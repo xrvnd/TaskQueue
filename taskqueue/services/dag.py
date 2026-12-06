@@ -217,6 +217,16 @@ async def _cancel_child(db: Db, child: ObjectId, parent: ObjectId) -> bool:
     return res.modified_count == 1
 
 
+async def _request_cancel(db: Db, child: ObjectId, parent: ObjectId) -> None:
+    """Defensive path for a running descendant: never touch its status, fence or lease. Its
+    worker sees the flag at the next heartbeat and acknowledges with the fenced cancel-ack (or the
+    claim pass cancels it if that worker is gone)."""
+    await db.jobs.update_one(
+        {"_id": child, "status": JobStatus.RUNNING},
+        {"$set": {"cancel_requested": True, "canceled_by": parent}},
+    )
+
+
 async def propagate(db: Db, start: dict[str, Any]) -> int:
     """BFS from one terminal job; returns how many jobs it finished propagating.
 
@@ -229,9 +239,18 @@ async def propagate(db: Db, start: dict[str, Any]) -> int:
     while queue:
         job_id, status = queue.popleft()
         async for child in db.jobs.find(
-            {"depends_on": job_id, "status": JobStatus.BLOCKED},
-            {"on_parent_failure": 1},
+            {"depends_on": job_id, "status": {"$in": [JobStatus.BLOCKED, JobStatus.RUNNING]}},
+            {"on_parent_failure": 1, "status": 1},
         ):
+            if child["status"] == JobStatus.RUNNING:
+                # Should not happen (a child runs only after every parent is satisfied), but if
+                # it does, `cancel` must still stop it, through its own worker.
+                if (
+                    status != JobStatus.SUCCEEDED
+                    and child["on_parent_failure"] == FailurePolicy.CANCEL
+                ):
+                    await _request_cancel(db, child["_id"], job_id)
+                continue
             if status == JobStatus.SUCCEEDED:
                 await resolve_edge(db, child["_id"], job_id)
             elif child["on_parent_failure"] == FailurePolicy.CONTINUE:

@@ -197,6 +197,7 @@ key, so nothing is created and the existing job is returned (200).
   | dead / canceled | `cancel` | blocked → `canceled`, `canceled_by = parent`, `propagated:false`; enqueue if newly canceled |
   | dead / canceled | `hold` | nothing: stays blocked until the parent is replayed and succeeds |
   | dead / canceled | `continue` | resolve edge (the failed dependency counts as satisfied) |
+  | dead / canceled | `cancel`, child already **running** (defensive; should not occur) | set `cancel_requested` + `canceled_by` only. Status, fence and lease are untouched; the child's worker acks via heartbeat → fenced cancel-ack |
 
   - `visited` only stops a job from being traversed twice. Every incoming edge is still handled by its own parent,
     so a `continue` child with two failed parents receives both edges.

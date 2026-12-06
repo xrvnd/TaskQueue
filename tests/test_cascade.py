@@ -1,10 +1,14 @@
+import asyncio
+
 import httpx
 from bson import ObjectId
 
 from taskqueue.core.config import Settings
 from taskqueue.core.db import Db
+from taskqueue.services.claim import ClaimedJob
 from taskqueue.services.dag import repair_sweep
 from taskqueue.services.fencing import complete, fail
+from taskqueue.worker.runner import Outcome, run_job
 from tests.helpers import claim_run, get
 
 Tenant = tuple[str, dict[str, str]]
@@ -116,3 +120,50 @@ async def test_mixed_policies_under_two_failed_parents(
     assert x["status"] == "canceled" and x["canceled_by"] in (ids["p1"], ids["p2"])
     # y continues past its canceled parent.
     assert (await get(db, ids["y"]))["status"] == "pending"
+
+
+async def test_running_descendant_gets_cancel_requested_and_worker_acks(
+    client: httpx.AsyncClient, db: Db, api_tenant: Tenant, settings: Settings
+) -> None:
+    tenant, headers = api_tenant
+    ids = await _workflow(client, headers, [("p", [], "cancel"), ("c", ["p"], "cancel")])
+    # Seed the anomaly: the child is already running under a valid lease and fence.
+    await db.jobs.update_one(
+        {"_id": ids["c"]},
+        [
+            {
+                "$set": {
+                    "status": "running",
+                    "q": "ready",
+                    "type": "sleep",
+                    "payload": {"seconds": 30},
+                    "worker_id": "W-child",
+                    "fence": 1,
+                    "attempts": 1,
+                    "lease_until": {
+                        "$dateAdd": {"startDate": "$$NOW", "unit": "second", "amount": 60}
+                    },
+                    "available_at": {
+                        "$dateAdd": {"startDate": "$$NOW", "unit": "second", "amount": 60}
+                    },
+                }
+            }
+        ],
+    )
+    seeded = await get(db, ids["c"])
+    await _kill(db, tenant, settings)  # the parent dies
+    await repair_sweep(db)
+
+    child = await get(db, ids["c"])
+    assert child["status"] == "running" and child["cancel_requested"] is True
+    assert child["canceled_by"] == ids["p"]
+    assert (child["fence"], child["lease_until"]) == (seeded["fence"], seeded["lease_until"])
+
+    # Its worker notices at the next heartbeat and acknowledges through the fenced write.
+    fast = settings.model_copy(update={"lease_seconds": 0.6})
+    outcome = await asyncio.wait_for(
+        run_job(db, ClaimedJob.from_doc(child), fast, asyncio.Event()), 5
+    )
+    assert outcome == Outcome.CANCELED
+    final = await get(db, ids["c"])
+    assert final["status"] == "canceled" and final["fence"] == 1 and final["propagated"] is False

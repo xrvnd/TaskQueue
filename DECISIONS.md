@@ -149,9 +149,10 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
 - Per the approved direction, the repair sweep is the only reconciliation path for children; workers do not propagate inline after a terminal write.
 - `/stats` returns per-status counts and a total, as in the plan. The assessment brief itself was not available to
   check for further required fields.
-- Phase 5: running descendants are not given `cancel_requested`. A child runs only once every parent is satisfied,
-  and a satisfied parent is terminal and cannot fail afterwards (replay applies only to dead jobs, which never
-  satisfied a `cancel`/`hold` child). So a cascade can only reach blocked children.
+- Running descendants under `cancel`: defensive path. A child normally runs only after every parent is satisfied, so
+  this should not occur. If propagation does find one, it sets `cancel_requested` (and `canceled_by`) and leaves
+  status, fence and lease alone. The child's worker acknowledges at its next heartbeat with the fenced cancel-ack,
+  or the claim pass cancels it after its lease expires.
 - `POST /jobs` accepts `depends_on` / `on_parent_failure` and reuses the one-job workflow path (`jobs._create_dependent`
   → `dag.create_workflow`), so there is one dependency implementation. Schedule templates reject `depends_on`.
 - Cron concurrency is tested with three schedulers that each have their own MongoDB client, inside one test
