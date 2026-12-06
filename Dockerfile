@@ -10,6 +10,7 @@ FROM base AS test
 RUN uv sync --frozen --no-install-project
 COPY --chown=app taskqueue ./taskqueue
 COPY --chown=app tests ./tests
+COPY --chown=app scripts ./scripts
 RUN uv sync --frozen
 CMD ["sh", "-c", "ruff check . && ruff format --check . && mypy && pytest -q"]
 

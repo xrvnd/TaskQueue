@@ -1,16 +1,26 @@
+import uuid
 from collections.abc import AsyncIterator
 
 import httpx
+import pytest
 import pytest_asyncio
 
+from taskqueue import seed
 from taskqueue.api.app import create_app
-from taskqueue.core.config import get_settings
+from taskqueue.core.config import Settings, get_settings
 from taskqueue.core.db import Db, connect
 
 
+@pytest.fixture(scope="session")
+def settings() -> Settings:
+    return get_settings()
+
+
 @pytest_asyncio.fixture(scope="session")
-async def db() -> AsyncIterator[Db]:
-    client, database = connect(get_settings())
+async def db(settings: Settings) -> AsyncIterator[Db]:
+    client, database = connect(settings)
+    await client.drop_database(settings.mongo_db)
+    await seed.main()
     yield database
     await client.close()
 
@@ -22,3 +32,19 @@ async def client(db: Db) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
+
+
+@pytest.fixture
+def tenant() -> str:
+    """A fresh tenant id per test, so raw service-level tests never see each other's jobs."""
+    return f"t-{uuid.uuid4().hex[:10]}"
+
+
+@pytest.fixture
+def acme(settings: Settings) -> dict[str, str]:
+    return {"X-API-Key": settings.seed_key_acme}
+
+
+@pytest.fixture
+def globex(settings: Settings) -> dict[str, str]:
+    return {"X-API-Key": settings.seed_key_globex}

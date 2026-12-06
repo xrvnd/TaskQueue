@@ -47,6 +47,15 @@ services:
       context: .
       target: test
     env_file: .env
+    # Separate DB so the compose workers never touch test jobs; short timings keep tests fast.
+    environment:
+      MONGO_DB: taskqueue_test
+      LEASE_SECONDS: "2"
+      BACKOFF_BASE: "0.1"
+      BACKOFF_CAP: "1"
+      POLL_MIN: "0.05"
+      POLL_MAX: "0.1"
+      SHUTDOWN_GRACE: "1"
     restart: "no"
     depends_on:
       seed:
