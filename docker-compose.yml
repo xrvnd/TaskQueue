@@ -1,0 +1,56 @@
+x-app: &app
+  build:
+    context: .
+    target: runtime
+  env_file: .env
+  restart: unless-stopped
+
+services:
+  mongo:
+    image: mongo:7
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      # Initiates the single-node replica set on first boot; the member host must be
+      # the service name so other containers can reach the primary.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try{rs.status().ok}catch(e){rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}).ok}"
+      interval: 3s
+      timeout: 10s
+      retries: 20
+      start_period: 5s
+
+  seed:
+    <<: *app
+    restart: "no"
+    command: ["python", "-m", "taskqueue.seed"]
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    ports:
+      - "8000:8000"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    env_file: .env
+    restart: "no"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+volumes:
+  mongo-data:
