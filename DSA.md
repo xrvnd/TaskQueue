@@ -139,6 +139,9 @@ document, `{V, tenants: {id: {weight, vtime, backlogged}}}`.
 | Probe tenants in order with the claim (partial-index seek each) | up to T × O(log n) |
 | Charge: one pipeline update, including `min` over backlogged vtimes for the V cap | O(T) on one document |
 
+Fairness counts jobs: each claim is one unit of work, whatever the job's runtime. This matches the brief ("count each
+job as one unit of work"); weighting by execution cost is not implemented.
+
 Over any window where a set of tenants stays backlogged, tenant t receives `weight_t / Σ weights` of the claims, ±
 about one increment plus the concurrency skew (≤ W per round). Measured with 3 real workers: 20.0 / 20.0 / 60.0% over
 240 claims.

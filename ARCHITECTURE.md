@@ -231,7 +231,7 @@ intermediate states are valid and repaired by an idempotent retry.
 |---|---|---|---|
 | Create job | — | single insert | atomic; an `Idempotency-Key` retry returns the same job |
 | Create workflow / dependent job | anywhere | nothing (transaction aborts) | client retries; a write conflict with a parent completion is retried by `with_transaction` |
-| Claim | — | single `findAndModify` | atomic |
+| Claim | — | single `findAndModify` | atomic; a lost reply is covered below (Lost replies) |
 | Claim → fairness charge | after claim, before charge | one run not charged | accepted, bounded under-charge (DECISIONS: SFQ limitations) |
 | Running a job | worker SIGKILL / host loss | `running` with a lease | lease expires; the next claim pass retries with backoff, or marks dead on the last attempt; a new fence rejects the old worker |
 | Running a job | worker frozen or partitioned | same, plus a zombie | the zombie's writes fail the fence/lease filter; it stops its own handler after one lease without a heartbeat |
@@ -242,39 +242,29 @@ intermediate states are valid and repaired by an idempotent retry.
 | Replay | — | single CAS | atomic; concurrent replays: exactly one wins |
 | Mongo outage | any time | — | the API returns errors / `/health` 503; workers back off (capped, jittered) and resume; in-flight jobs whose leases lapse are retried |
 
-## Threat note (draft)
+## Lost replies (worker claim, API create)
 
-> This draft could not be checked against BRIEF §10: the brief was not available. It covers the failure modes named
-> in the task (worker crashes, zombie workers, races, tenant floods, failing dependencies) plus basic security.
-> Status: **defended**, **partial** or **not defended**.
-
-| Threat / failure | Status | How, or why not |
-|---|---|---|
-| Worker crash mid-job | Defended | Lease expiry plus a claim-pass retry with backoff; attempts are counted at claim, so poison jobs still end in the DLQ (`test_crash`, `test_lease`) |
-| Slow / frozen ("zombie") worker | Defended | Fencing token, plus `status:"running"` and `lease_until > $$NOW` in every worker write (`test_fencing` matrix); the zombie stops itself after one lease without a heartbeat |
-| Duplicate execution | Partial | At most one run can *commit a result* (fence). A handler may still *execute* twice (at-least-once), so external side effects must be idempotent |
-| Races between claimers | Defended | Single-document atomic claim (`test_claim`: 50 claimers, 0 duplicates) |
-| Races: cancel vs completion, replay vs replay, parent completion vs child creation, concurrent parents, concurrent cron ticks | Defended | CAS filters, the `child_seq` write conflict, the `$setUnion`/`$setIsSubset` resolve edge, and a unique tick index (tests in the requirement map) |
-| Worker clock skew | Defended | All lease, run and cron times come from the DB clock (`$$NOW`, `hello.localTime`); workers use only `monotonic` (`test_clock_skew`) |
-| Tenant flood (one tenant submits a huge backlog) | Partial | SFQ keeps other tenants' weighted share of *claims* (`test_fairness`). There is **no per-tenant submission rate limit or quota**, so a flood still consumes storage and API capacity |
-| Expensive jobs from one tenant | Not defended | Fairness counts jobs, not runtime; `timeout_seconds` (≤ 3600) bounds a single run |
-| Failing dependencies | Defended | Per-child `cancel` / `hold` / `continue`; cascades are idempotent and crash-repaired by the sweep (`test_cascade`) |
-| Poison job | Defended | `max_attempts` ≤ 10 with exponential backoff, then the DLQ; `PermanentError` skips retries |
-| Cross-tenant access | Defended | Every query is scoped by the tenant id derived from the API key; another tenant's ids return 404/422 (`test_isolation` and others) |
-| API key theft / brute force | Partial | Keys are stored as SHA-256 hashes, never in code or images. There is no rate limiting, key rotation, expiry or TLS in this deployment |
-| Operator / NoSQL injection via payloads | Defended | All user values in update pipelines are wrapped in `$literal`; tenant ids in fairness state go through `$getField`/`$setField`, never field paths |
-| Oversized requests | Partial | Payload ≤ 64 KB, workflow ≤ 500 jobs, bounded field sizes. No global request-size or connection limits beyond the server defaults |
-| Malicious handler code | Not defended | Handlers are trusted code inside the worker process; there is no sandboxing |
-| MongoDB unavailable / data loss | Partial | Clients back off and recover. A single-node replica set has no redundancy; production needs a 3-member set (see below) |
+- **A worker claims a job but the reply is lost.** The claim (`findAndModify`) has already committed: the job is
+  `running` with `fence + 1`, `attempts + 1` and a lease.
+  - PyMongo retries a retryable write once on a network error. The server recognises the retry (same session
+    transaction number) and returns the original result, so usually the worker simply gets its claim.
+  - If that also fails, the worker never learns it holds the job, so it never heartbeats it. The lease expires and
+    the next claim pass settles the job: back to `pending` with backoff, or `dead` if that was the last attempt.
+  - The lost claim **counts as one attempt** (attempts are counted at claim time), and the fence it took means any
+    late write from that worker would be rejected. Its fairness charge is never made: a one-claim under-charge.
+- **The API commits a job but crashes before replying.** A client retry with the same `Idempotency-Key` hits the
+  unique `(tenant_id, idempotency_key)` index and gets the existing job (200) instead of a second one. This holds
+  for dependent jobs too: their transaction either committed (retry → existing job) or did not (retry creates it).
+  A retry **without** a key creates a duplicate; the key is the client's tool for safe retries.
 
 ## Deployment and scaling
 
-**Current (this repo):**
+**Current implementation (this repo):**
 - One Docker Compose host: one API container and three worker containers.
 - A single-node MongoDB replica set, there only so transactions work.
 - Fairness state in one document; maintenance (cron and sweep) in every worker.
 
-**Proposed for production on AWS. Not implemented.**
+**Proposed for production on AWS (not implemented; nothing below exists in this repo):**
 - **Database.** MongoDB Atlas on AWS, or a self-managed 3-member replica set across three AZs, with majority writes.
   Amazon DocumentDB would need verification before use: its MongoDB compatibility differs, and this code relies on
   pipeline updates and operators such as `$getField`, `$setField`, `$dateAdd` and `$rand`.
@@ -284,7 +274,7 @@ intermediate states are valid and repaired by an idempotent retry.
 - **Secrets.** API keys and the DB URI in AWS Secrets Manager. Keys are issued per tenant, with rotation.
 - **Shutdown.** Rolling deploys rely on SIGTERM → grace → fenced release. ECS `stopTimeout` must exceed
   `SHUTDOWN_GRACE`.
-- **Scaling limits of the current design, and the next steps:**
+- **Scaling limits of the current design, and proposed next steps (none implemented):**
   - **Fairness document hot spot.** Every claim writes it. Shard tenants into several pools (one doc each), or move
     to per-tenant docs with V maintained by a periodic aggregate.
   - **O(T) probes per pick.** Keep a per-tenant ready-count hint (or a `ready_tenants` set) so empty tenants are
@@ -296,3 +286,21 @@ intermediate states are valid and repaired by an idempotent retry.
     either way, because it is partial on `q:"ready"`.
   - **Sharding `jobs` by `tenant_id`.** Every hot query (claim, list, stats) includes `tenant_id`. Transactions then
     become cross-shard only for workflows with external parents.
+
+## What I left out and what I would build next
+
+None of these exist in the current implementation.
+
+- **Per-tenant submission rate limits and quotas.** Today a tenant can submit without limit; fairness only protects
+  other tenants' share of *execution*. Next: a token bucket per API key at the API, plus caps on queued jobs and
+  schedules per tenant.
+- **API key rotation and expiry.** Keys are static SHA-256 hashes seeded from `.env`. Next: several active keys per
+  tenant with `expires_at`, an endpoint to rotate keys and revoke the old one, and keys issued from a secrets manager.
+- **Operational metrics and monitoring.** Today there are only structured log lines and `/stats`. Next: Prometheus
+  metrics for queue depth per tenant, claim latency, lease expiries, DLQ growth, sweep backlog (`propagated:false`
+  count) and cron lag, with alerts on DLQ growth and sweep backlog.
+- **`hold` children under a canceled parent.** They stay blocked, because only dead jobs can be replayed. If the
+  product needs it: an explicit "release / cancel held children" endpoint, or replay for canceled jobs.
+- **A cron concurrency test with separate scheduler processes.** The current test races three MongoDB clients
+  inside one process. Next: spawn three worker processes against one due schedule over several ticks and assert one
+  job per tick.

@@ -149,8 +149,8 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
 - Fenced writes live in `services/fencing.py` (not listed in the plan's module tree) so `claim.py` only claims.
 - Running-job cancel returns 202 (accepted, worker will stop it); pending/blocked cancel returns 200.
 - Per the approved direction, the repair sweep is the only reconciliation path for children; workers do not propagate inline after a terminal write.
-- `/stats` returns per-status counts and a total, as in the plan. The assessment brief itself was not available to
-  check for further required fields.
+- `/stats` returns per-status counts and a total, as in the plan. (At Phase 4 the assessment brief was not available
+  to check for further required fields; it is not part of this repository.)
 - Running descendants under `cancel`: defensive path. A child normally runs only after every parent is satisfied, so
   this should not occur. If propagation does find one, it sets `cancel_requested` (and `canceled_by`) and leaves
   status, fence and lease alone. The child's worker acknowledges at its next heartbeat with the fenced cancel-ack,

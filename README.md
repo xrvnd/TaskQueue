@@ -3,7 +3,8 @@
 Multi-tenant distributed job scheduler: Python 3.12, FastAPI, MongoDB 7 (single-node replica set), Docker Compose.
 It stays correct under worker crashes, slow "zombie" workers, races, tenant floods and failing dependencies.
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): design, lifecycle, failure handling, threat note, scaling.
+- [ARCHITECTURE.md](ARCHITECTURE.md): design, lifecycle, failure handling, lost replies, scaling, what's next.
+- [Threat note](#threat-note) and [compliance status](#compliance-status) are at the end of this README.
 - [DSA.md](DSA.md): index evidence, algorithms and complexity.
 - [DECISIONS.md](DECISIONS.md): AI suggestions that were corrected, the fairness algorithm, plan deviations.
 
@@ -28,6 +29,9 @@ curl -s localhost:8000/health         # {"status":"ok"}
   | `initech` | `demo-key-initech` | 3 |
 
 - Every request except `/health` needs `X-API-Key`.
+- **Topology:** `docker-compose.yml` defines three worker services (`worker-1`, `worker-2`, `worker-3`). This is a
+  fixed development/demo topology. It shows that several workers coordinate correctly through MongoDB; it is not
+  autoscaling. More workers are added by declaring more services with distinct `WORKER_ID`s.
 - Stop with `docker compose down`. Add `-v` to also delete the data volume.
 
 ## Demo evidence
@@ -155,7 +159,8 @@ sleep 70; curl -s -H "$K" "$API/jobs?type=echo" | grep -o '"tick":true' | wc -l 
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H "$K" $API/schedules/$SCHED  # 204: stop it
 ```
 
-Within a minute, exactly one job per tick appears (`curl -s -H "$K" "$API/jobs?type=echo" | grep tick`). Its
+Missed ticks (for example while all workers are down) produce **one** catch-up job, not one job per missed
+interval; the schedule then jumps to its next future time. Within a minute, exactly one job per tick appears (`curl -s -H "$K" "$API/jobs?type=echo" | grep tick`). Its
 `worker_id` is whichever of the three workers' maintenance loops won the tick.
 
 ## API summary
@@ -188,7 +193,7 @@ make test        # = docker compose --profile test run --build --rm tests
 
 ### Requirement → test map
 
-Section numbers follow the assessment brief as referenced in the implementation plan.
+Section numbers are as numbered in the implementation plan. They have not been re-verified against the brief text.
 
 | Requirement | Tests |
 |---|---|
@@ -235,15 +240,17 @@ run during development.
 
 ## Known limitations and assumptions
 
-- **At-least-once execution.** A handler can run again after a crash or lease loss; exactly-once effects are the
-  handler's job (see the contract above).
+- **At-least-once execution.** A handler can run again after a crash, a lost claim reply or a lease loss. Fencing
+  guarantees that only the current lease holder can *commit* a result. It does not make *execution* exactly-once:
+  a stale worker may still be running its handler when its write is rejected, so external side effects must be
+  idempotent (see the contract above).
 - **Expired leases are detected lazily** by the next claim pass on that tenant. Recovery takes about lease +
   backoff (~30–35s with the default 30s lease). `/stats` shows the job as `running` until then.
 - **Propagation latency.** Children react within about one maintenance interval (~1s) after a parent finishes,
   because the repair sweep is the only propagation path.
 - **`hold` under a *canceled* parent stays blocked forever.** Only dead jobs can be replayed. Cancel the held child
   yourself if needed.
-- **Fairness counts jobs, not cost.**
+- **Fairness counts jobs** (each job is one unit of work, as the brief specifies), not execution time.
   - A worker crash between a claim and its fairness charge leaves that one claim uncharged (no reservation protocol,
     by design).
   - Stale snapshots can skew one round by up to the number of workers.
@@ -252,6 +259,43 @@ run during development.
 - **Single-node replica set.** It is there for transactions, not availability. A Mongo outage pauses the system:
   workers and the API back off and recover, but nothing runs meanwhile.
 - **Demo keys only.** API keys come from `.env` and are stored as SHA-256 hashes. There is no key rotation, rate
-  limiting or TLS in this deployment (see the threat note in ARCHITECTURE.md).
+  limiting or TLS in this deployment (see the threat note below).
 - **Concurrency tests mostly use asyncio tasks in one process.** The cron test uses three separate DB clients in
   one process. The crash and shutdown tests use real worker processes. The DB-level races are the same either way.
+
+## Threat note
+
+Each statement below was checked against the code and the tests named.
+
+| # | Threat | Status | What the implementation does, and its limits |
+|---|---|---|---|
+| 1 | **Queue flood / huge payloads** | Partially defended | `payload` is capped at 64 KB (JSON-encoded, checked in `JobCreate`), and other fields are bounded (`type` ≤ 100 chars, `priority` 0–9, `max_attempts` 1–10, `timeout_seconds` ≤ 3600). SFQ keeps each tenant's weighted share of *execution*, so one tenant's backlog cannot starve others (`test_fairness`). There is **no submission rate limit and no per-tenant quota**: a tenant can still fill storage and use API capacity. A workflow request can carry 500 × 64 KB payloads; there is no overall request-size limit beyond server defaults |
+| 2 | **ID guessing** | Defended | Every lookup filters by the tenant from the API key. Another tenant's id, a nonexistent id and a malformed id all return the same `404 {"code":"not_found","message":"job not found"}` (get, cancel, replay), so existence is not revealed. As a workflow parent, a foreign id and a nonexistent id get the same 422 message (`test_isolation`, `test_dlq`, `test_dag`). Ids are ObjectIds, which are not secret but carry no access |
+| 3 | **Huge / deep workflow or hidden cycle** | Partially defended | Bounded: ≤ 500 jobs per workflow, ≤ 500 `depends_on` entries per job, so ≤ 250,000 edges per request; validation is Kahn's algorithm, O(V + E), and any cycle (including self-dependency) is rejected with its path (`test_dag`). A hidden cycle across requests is impossible: external parents must already exist, and existing jobs never gain new parents. **Not bounded:** chaining workflows through existing parents makes depth and total graph size unbounded across requests, and one cascade BFS in the sweep traverses the whole affected subgraph. Each sweep pass starts from at most 200 jobs, but a single cascade is not size-capped |
+| 4 | **Poison job** | Defended | `max_attempts` (1–10, default 3) with exponential backoff; attempts are counted at claim time, so crashes and lease expiries count too. Then `dead` (the DLQ), keeping the last 10 errors. `PermanentError` skips retries; `timeout_seconds` bounds each run (`test_retry`, `test_dlq`, `test_lease`) |
+| 5 | **Client retry duplicates** | Defended (when the client sends a key) | `Idempotency-Key` is unique per tenant (unique index). 20 concurrent requests with one key create exactly one job: one 201, the rest 200 with the same job, including jobs with dependencies (`test_idempotency`, `test_job_dependencies`). Limits: retries **without** a key create duplicates, and a reused key returns the original job even if the new request body differs (bodies are not compared) |
+| 6 | **Slow, frozen or disconnected worker** | Defended for results; execution is at-least-once | A job is held through a lease renewed by heartbeats every LEASE/3. Every worker write requires the current fence, `status:"running"` and `lease_until > $$NOW` (`test_fencing` matrix: 5 writes × 4 breaches). An expired lease is retried by the next claim pass with a new fence, so a frozen worker's late result is rejected (zombie demo). A worker that cannot reach the DB stops its own handler after one lease without a successful heartbeat (`test_partitioned_worker_stops_its_handler`). **Semantics: at-least-once execution, at-most-one committed result.** The handler may run twice (old and new worker overlap), so side effects outside TaskQueue must be idempotent |
+| 7 | **Wrong clock** | Partially defended | Worker clocks don't matter. Lease start/end, retry times and the claim's eligibility test use MongoDB's `$$NOW`; `run_at` and cron times use the server's `hello.localTime`; handler timeouts use the worker's monotonic clock (`test_clock_skew`: ±60s worker skew has no effect). **Not defended:** a wrong MongoDB server clock. Every time decision follows it, so a server clock jump would expire leases or fire delayed jobs early or late |
+| 8 | **Stolen API key** | Not defended after theft | Keys are stored only as unsalted SHA-256 hashes, so their safety at rest depends on keys being long and random (the demo keys in `.env.example` are not, and are for local use only). Keys are not in the code or Docker images. A stolen key gives full access to that tenant until an operator changes its hash in the database: there is **no rotation, expiry, revocation endpoint, rate limiting or TLS** in this deployment. Other tenants are unaffected |
+| 9 | **Cron creating many jobs** | Partially defended | Each schedule creates at most one job per tick: the unique `(schedule_id, tick)` index plus a compare-and-set, even with all workers racing and across crashes (`test_cron`). After downtime it creates **one** catch-up job, then jumps to the next future tick. Cron granularity is one minute, so a schedule creates at most one job per minute. **Not bounded:** the number of schedules per tenant, so many schedules can still create many jobs |
+
+## Compliance status
+
+These are the author's assessment from the code and tests. Where a row cites the brief, the wording is as quoted
+by the author; the other rows have not been checked against the brief text.
+
+| Requirement (plan numbering) | Status | Evidence / note |
+|---|---|---|
+| 4.1 Auth and tenant isolation | Met | `api/deps.py`; `test_auth`, `test_isolation`, isolation cases in `test_dlq`, `test_stats`, `test_cron`, `test_dag` |
+| 4.2 Priority and delayed jobs | Met | claim index sort; `test_priority_delay`, `test_fairness::test_priority_then_age_within_a_tenant` |
+| 4.3 Idempotent create | Met | unique index; `test_idempotency`, `test_job_dependencies` |
+| 4.4 Crash recovery | Met | leases + claim pass; `test_crash`, `test_shutdown`, kill demo |
+| 4.5 Cron | Met | insert-then-CAS; `test_cron`. Caveat: the concurrency test uses three DB clients in one process, not three processes |
+| 4.6 Cancel | Met | `test_cancel`, `test_cascade::test_running_descendant_gets_cancel_requested_and_worker_acks` |
+| 5.1 Atomic claim and leases | Met | `services/claim.py`; `test_claim`, `test_lease`, `test_clock_skew` |
+| 5.2 Fencing | Met | `services/fencing.py`; `test_fencing`, zombie demo |
+| 5.3 Weighted fairness | Met | Brief: "Count each job as one unit of work." SFQ over job counts; `test_fairness` + three-worker shares (DECISIONS.md). Execution cost is not weighted, which matches the requirement (DSA.md) |
+| 5.4 Retries and DLQ | Met | `test_retry`, `test_dlq` |
+| 5.5 Workflows and failure policies | Met | Brief, `hold`: "the child stays blocked. If the parent is replayed and then succeeds, the child continues." Implemented and tested (`test_cascade::test_hold_waits_for_replay_and_success`). Replay applies to dead jobs only (§5.4), so a `hold` child under a *canceled* parent stays blocked; this matches the quoted wording |
+| Execution semantics | At-least-once | Fencing guarantees one committed result, not one execution (threat note #6) |
+| Claim query efficiency | Met | DSA.md explain output; `test_claim::test_claim_query_uses_index` |
