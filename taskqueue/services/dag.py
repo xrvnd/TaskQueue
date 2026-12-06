@@ -100,8 +100,16 @@ async def _touch_parents(
     return res.matched_count
 
 
-async def create_workflow(db: Db, tenant_id: str, body: WorkflowCreate) -> dict[str, ObjectId]:
-    """Creates every job or none. Returns key -> job id."""
+async def create_workflow(
+    db: Db, tenant_id: str, body: WorkflowCreate, idempotency_key: str | None = None
+) -> dict[str, ObjectId]:
+    """Creates every job or none. Returns key -> job id.
+
+    `idempotency_key` is only for the single-job path (POST /jobs with depends_on); a duplicate
+    raises DuplicateKeyError out of the transaction, which then has created nothing.
+    """
+    if idempotency_key is not None and len(body.jobs) != 1:
+        raise ValueError("idempotency_key applies to single-job workflows only")
     external = _validate(body)
     ids = {n.key: ObjectId() for n in body.jobs}
 
@@ -123,6 +131,8 @@ async def create_workflow(db: Db, tenant_id: str, body: WorkflowCreate) -> dict[
         docs = []
         for node in body.jobs:
             doc = new_job_doc(tenant_id, node, now)
+            if idempotency_key is not None:
+                doc["idempotency_key"] = idempotency_key
             deps = [ids[r] if r in ids else external[r] for r in node.depends_on]
             done = []
             canceled_by = None
@@ -149,7 +159,11 @@ async def create_workflow(db: Db, tenant_id: str, body: WorkflowCreate) -> dict[
             elif not set(deps) <= set(done):
                 doc |= {"status": JobStatus.BLOCKED, "q": None}
             docs.append(doc)
-        await db.jobs.insert_many(docs, session=session)
+        if len(docs) == 1:
+            # insert_one so a duplicate idempotency key surfaces as DuplicateKeyError.
+            await db.jobs.insert_one(docs[0], session=session)
+        else:
+            await db.jobs.insert_many(docs, session=session)
 
     async with db.client.start_session() as session:
         # with_transaction retries the callback on TransientTransactionError (write conflicts)

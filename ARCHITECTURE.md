@@ -171,6 +171,10 @@ made during implementation are in [DECISIONS.md](DECISIONS.md#weighted-fairness-
     see the children.
   - `test_concurrent_parent_completion_never_strands_child` holds this window open and fails without the touch.
 
+`POST /jobs` with `depends_on` (existing job ids) is a one-job workflow through the same function, with its
+`Idempotency-Key` stored on that job. A concurrent duplicate makes its transaction's insert fail with a duplicate
+key, so nothing is created and the existing job is returned (200).
+
 ## Dependency resolution and propagation
 
 - **Every terminal transition sets `propagated:false`:** worker success, failure → dead, cancel-ack, release → dead,

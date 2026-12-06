@@ -18,6 +18,8 @@ class JobCreate(BaseModel):
     run_at: datetime | None = None
     delay_seconds: float | None = Field(default=None, ge=0)
     on_parent_failure: FailurePolicy = FailurePolicy.CANCEL
+    # Ids of existing jobs of the same tenant (in a workflow, also keys of sibling jobs).
+    depends_on: list[str] = Field(default_factory=list, max_length=500)
 
     @field_validator("payload")
     @classmethod
@@ -76,8 +78,6 @@ MAX_WORKFLOW_JOBS = 500
 
 class WorkflowNode(JobCreate):
     key: str = Field(min_length=1, max_length=100)
-    # Each entry is a key of this workflow or the id of an existing job of the same tenant.
-    depends_on: list[str] = Field(default_factory=list, max_length=MAX_WORKFLOW_JOBS)
 
 
 class WorkflowCreate(BaseModel):

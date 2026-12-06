@@ -38,7 +38,9 @@ curl -X POST localhost:8000/schedules -H 'X-API-Key: demo-key-acme' -H 'Content-
      -d '{"cron": "* * * * *", "job": {"type": "echo", "payload": {"tick": true}}}'
 ```
 
-- `depends_on` entries are keys of the same workflow or ids of existing jobs of the same tenant.
+- `depends_on` entries are keys of the same workflow or ids of existing jobs of the same tenant. `POST /jobs` also
+  accepts `depends_on` (existing job ids only) and `on_parent_failure`. It goes through the same one-job workflow
+  transaction, so the semantics are identical.
 - `on_parent_failure` is `cancel` (default), `hold` or `continue`.
 - Cron is five-field UTC. Cron ticks and dependency propagation run in each worker's maintenance loop
   (`MAINTENANCE_INTERVAL`, default 1s); there is no separate scheduler service.
@@ -68,7 +70,6 @@ jobs, and short timings (2s lease, 0.1s backoff base, 1s cap).
   because the repair sweep is the only propagation path.
 - **`hold` under a *canceled* parent stays blocked forever.** Only dead jobs can be replayed. Cancel the held child
   yourself if needed.
-- **`POST /jobs` does not take `depends_on`.** Use `POST /workflows`; a one-job workflow can depend on existing jobs.
 
 - **Expired leases are detected lazily** by the next claim pass on that tenant. Recovery time ≈ lease + backoff.
 - **Fairness counts jobs, not cost.** A worker crash between a claim and its fairness charge leaves that one claim

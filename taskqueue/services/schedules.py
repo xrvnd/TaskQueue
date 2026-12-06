@@ -11,7 +11,7 @@ from taskqueue.domain.schemas import JobCreate, ScheduleCreate, ScheduleOut
 from taskqueue.services.jobs import new_job_doc, parse_id
 
 
-class InvalidCron(Exception):
+class InvalidSchedule(Exception):
     pass
 
 
@@ -22,7 +22,7 @@ def next_after(cron: str, after: datetime) -> datetime:
 
 def _validate_cron(cron: str) -> None:
     if len(cron.split()) != 5 or not croniter.is_valid(cron):
-        raise InvalidCron(f"not a five-field cron expression: {cron!r}")
+        raise InvalidSchedule(f"not a five-field cron expression: {cron!r}")
 
 
 def _out(doc: dict[str, Any]) -> ScheduleOut:
@@ -39,6 +39,8 @@ def _out(doc: dict[str, Any]) -> ScheduleOut:
 
 async def create_schedule(db: Db, tenant_id: str, body: ScheduleCreate) -> ScheduleOut:
     _validate_cron(body.cron)
+    if body.job.depends_on:
+        raise InvalidSchedule("schedule templates cannot have depends_on")
     now = await db_now(db)
     doc = {
         "_id": ObjectId(),

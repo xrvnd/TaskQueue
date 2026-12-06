@@ -31,6 +31,7 @@ Every AI suggestion is reviewed before commit; corrections are recorded as they 
 | 25 | Race test for workflow creation vs parent completion ran the sweep only after both finished | The missed-wakeup window (parent finishes and is swept between the transaction's read and its commit) was never hit. Mutation check: the test still passed with the `child_seq` touch removed | Sweeps run continuously during creation, and the test holds the transaction open 20ms after the touch (`_touch_parents` seam). Without the touch it fails; with it, it passes | test_dag::test_concurrent_parent_completion_never_strands_child (mutation-checked) |
 | 26 | Plan: propagate inline after each terminal write, with the sweep as a backup after 5s | Two code paths for one guarantee, and the approved direction was a single mechanism | The sweep is the only propagation path, with no age filter, so children react within about one maintenance interval (~1s) | test_dag, test_cascade |
 | 27 | Replay left `propagated:false` from the dead state | A replayed (now pending) job would sit in the sweep's partial index, and if the sweep had not run yet, `cancel` children would be cancelled for an outcome that no longer stands | Replay sets `propagated:true`; the job's next terminal transition sets it false again | test_cascade::test_hold_waits_for_replay_and_success |
+| 28 | Duplicate idempotency key in the dependent-job path caught as `DuplicateKeyError` | Inside the workflow transaction the insert used `insert_many`, which reports duplicates as `BulkWriteError`; concurrent keyed requests returned 500 | A single-job workflow inserts with `insert_one` | test_job_dependencies::test_idempotency_with_dependencies |
 
 ## Weighted fairness: start-time fair queueing (SFQ)
 
@@ -151,8 +152,8 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
 - Phase 5: running descendants are not given `cancel_requested`. A child runs only once every parent is satisfied,
   and a satisfied parent is terminal and cannot fail afterwards (replay applies only to dead jobs, which never
   satisfied a `cancel`/`hold` child). So a cascade can only reach blocked children.
-- `POST /jobs` does not accept `depends_on`; dependencies are created through `POST /workflows` (a one-job workflow
-  can depend on existing jobs).
+- `POST /jobs` accepts `depends_on` / `on_parent_failure` and reuses the one-job workflow path (`jobs._create_dependent`
+  → `dag.create_workflow`), so there is one dependency implementation. Schedule templates reject `depends_on`.
 - Cron concurrency is tested with three schedulers that each have their own MongoDB client, inside one test
   process. That is the same DB-level race as three worker processes. The real three-worker stack was exercised in
   the Docker gate.

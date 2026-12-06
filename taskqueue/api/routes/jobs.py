@@ -7,6 +7,7 @@ from taskqueue.api.errors import ApiError
 from taskqueue.domain.enums import JobStatus
 from taskqueue.domain.schemas import JobCreate, JobOut, JobPage
 from taskqueue.services import jobs
+from taskqueue.services.dag import WorkflowError
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -19,7 +20,10 @@ async def create(
     tenant_id: TenantId,
     idempotency_key: Annotated[str | None, Header(max_length=200)] = None,
 ) -> JobOut:
-    job, created = await jobs.create_job(db, tenant_id, body, idempotency_key)
+    try:
+        job, created = await jobs.create_job(db, tenant_id, body, idempotency_key)
+    except WorkflowError as exc:
+        raise ApiError(422, "validation_error", exc.message, exc.details) from exc
     if not created:
         response.status_code = 200
     return job

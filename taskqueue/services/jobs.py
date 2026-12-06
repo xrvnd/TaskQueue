@@ -10,7 +10,7 @@ from pymongo.errors import DuplicateKeyError
 from taskqueue.core.clock import db_now
 from taskqueue.core.db import Db
 from taskqueue.domain.enums import TERMINAL, JobStatus
-from taskqueue.domain.schemas import JobCreate, JobOut, JobPage
+from taskqueue.domain.schemas import JobCreate, JobOut, JobPage, WorkflowCreate, WorkflowNode
 
 _ID_FIELDS = {"id", "depends_on", "parents_done", "canceled_by"}
 
@@ -68,7 +68,13 @@ def new_job_doc(tenant_id: str, body: JobCreate, now: datetime) -> dict[str, Any
 async def create_job(
     db: Db, tenant_id: str, body: JobCreate, idempotency_key: str | None
 ) -> tuple[JobOut, bool]:
-    """Returns (job, created). The unique idempotency index makes concurrent replays converge."""
+    """Returns (job, created). The unique idempotency index makes concurrent replays converge.
+
+    A job with dependencies goes through the one-job workflow path (same transaction, parent
+    touch and resolution semantics); dag.WorkflowError reports invalid parents.
+    """
+    if body.depends_on:
+        return await _create_dependent(db, tenant_id, body, idempotency_key)
     doc = new_job_doc(tenant_id, body, await db_now(db))
     if idempotency_key:
         doc["idempotency_key"] = idempotency_key
@@ -81,6 +87,25 @@ async def create_job(
         assert existing is not None
         return to_out(existing), False
     doc["_id"] = res.inserted_id
+    return to_out(doc), True
+
+
+async def _create_dependent(
+    db: Db, tenant_id: str, body: JobCreate, idempotency_key: str | None
+) -> tuple[JobOut, bool]:
+    from taskqueue.services import dag  # dag builds on this module's job documents
+
+    node = WorkflowNode(key="job", **body.model_dump())
+    try:
+        ids = await dag.create_workflow(db, tenant_id, WorkflowCreate(jobs=[node]), idempotency_key)
+    except DuplicateKeyError:
+        existing = await db.jobs.find_one(
+            {"tenant_id": tenant_id, "idempotency_key": idempotency_key}
+        )
+        assert existing is not None
+        return to_out(existing), False
+    doc = await db.jobs.find_one({"_id": ids["job"]})
+    assert doc is not None
     return to_out(doc), True
 
 

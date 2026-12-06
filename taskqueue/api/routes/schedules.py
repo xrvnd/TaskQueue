@@ -12,7 +12,7 @@ router = APIRouter(prefix="/schedules", tags=["schedules"])
 async def create(body: ScheduleCreate, db: DbDep, tenant_id: TenantId) -> ScheduleOut:
     try:
         return await schedules.create_schedule(db, tenant_id, body)
-    except schedules.InvalidCron as exc:
+    except schedules.InvalidSchedule as exc:
         raise ApiError(422, "validation_error", str(exc)) from exc
 
 
