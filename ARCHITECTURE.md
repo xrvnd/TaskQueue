@@ -15,7 +15,7 @@ Client ──X-API-Key──► api ──► MongoDB rs0 ◄── worker-1 ┐
 | `api` | Auth, validation, job CRUD (workflows, schedules, DLQ, cancel, stats arrive in later phases) |
 | `seed` | Idempotent upsert of 3 demo tenants (weights 1/1/3) and fairness docs |
 | `mongo` | Only shared state; replica set enables transactions |
-| workers | Added in Phase 3 |
+| `worker-1..3` | Claim, execute with heartbeat, fenced finalize (`python -m taskqueue.worker`, `WORKER_ID` per service) |
 
 ## Time sources
 
@@ -51,4 +51,49 @@ Indexes are created idempotently by `core/db.py:ensure_indexes` (see the functio
 | running (lease expired) | pending / dead / canceled | claim pass, no fence/attempt bump |
 | dead | pending | replay |
 
-Claim, fencing, fairness, DAG and cron sections are added with the phases that implement them.
+
+## Claim (`services/claim.py`)
+
+One `find_one_and_update` per tenant probe, filter `{tenant_id, q:"ready", $expr: available_at <= $$NOW}`,
+sort `priority desc, available_at asc` (served by `claim_ready`, see DSA.md). The update is a two-stage pipeline:
+
+1. **Decide** `_action` from the matched doc: `cancel_requested` → cancel; running with `attempts >= max_attempts` → dead;
+   running (so its lease expired) → retry; otherwise → run.
+2. **Apply**: only `run` bumps `fence` and `attempts` and sets `lease_until = available_at = $$NOW + lease`.
+   `retry` re-queues with `available_at = $$NOW + backoff(attempts)` and records "lease expired";
+   `dead` / `cancel` clear `q` and set `propagated:false`.
+
+The worker executes only a doc returned `running` with its own `worker_id`. Settling an expired lease does not count
+as an attempt, because the attempt was counted when that run was claimed. A poison job is therefore dead after
+exactly `max_attempts` runs.
+
+## Fencing (`services/fencing.py`)
+
+Every worker write filters on `{_id, fence, status:"running", lease_until > $$NOW}`. Success and failure also require
+`cancel_requested:false`, so a cancel that lands first wins. When a write matches nothing, the worker re-reads the job
+to *explain* it: fence changed → lost lease; terminal → drop; not running or lease past DB time → lost lease;
+cancel requested → send the (fenced) cancel-ack. All user values go into pipelines through `$literal`.
+
+## Worker (`worker/`)
+
+- `runner.run_job` starts the handler (`wait_for(timeout_seconds)`), the lease keeper and a shutdown-grace timer, and
+  waits FIRST_COMPLETED. In `finally` every task is cancelled and awaited, so nothing is orphaned.
+- The lease keeper heartbeats every `LEASE/3`. If the DB is unreachable it declares the lease lost once a full lease
+  has passed locally (monotonic) since the last renewal was sent, so a partitioned worker stops its handler.
+- A finished handler wins over a simultaneous signal: the fenced write decides.
+- SIGTERM: stop claiming. The current job gets `SHUTDOWN_GRACE` (below Compose `stop_grace_period`), then it is
+  cancelled and handed back with a fenced release. The attempt stays counted.
+- DB errors in the loop: capped, jittered exponential backoff. The worker never exits on a DB blip.
+- Tenant order is a shuffle until SFQ fairness lands in Phase 4.
+
+## Cancel (`POST /jobs/{id}/cancel`)
+
+- pending/blocked → canceled atomically (200).
+- running → `cancel_requested` (202). The worker stops it at its next heartbeat or finalize. If the worker is dead,
+  the claim pass cancels the job once the lease expires.
+- terminal → 409; other tenant or unknown → 404.
+
+The two steps run in a loop, so a job that changes state between them (claimed, or retried back to pending) is
+handled rather than misreported as 409.
+
+Fairness, DLQ, DAG and cron sections are added with the phases that implement them.

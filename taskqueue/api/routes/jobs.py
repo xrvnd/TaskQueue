@@ -46,3 +46,19 @@ async def list_(
     if page is None:
         raise ApiError(422, "validation_error", "malformed cursor")
     return page
+
+
+@router.post(
+    "/{job_id}/cancel",
+    response_model=JobOut,
+    responses={202: {"description": "Running: cancel requested, the worker will stop it"}},
+)
+async def cancel(job_id: str, response: Response, db: DbDep, tenant_id: TenantId) -> JobOut:
+    outcome, job = await jobs.cancel_job(db, tenant_id, job_id)
+    if outcome == jobs.CancelOutcome.NOT_FOUND or job is None:
+        raise ApiError(404, "not_found", "job not found")
+    if outcome == jobs.CancelOutcome.TERMINAL:
+        raise ApiError(409, "conflict", f"job already {job.status}")
+    if outcome == jobs.CancelOutcome.REQUESTED:
+        response.status_code = 202
+    return job

@@ -19,11 +19,14 @@ Every AI suggestion is reviewed before commit; corrections are recorded as they 
 | 13 | Put user-supplied values (result, error message, worker id) straight into update pipelines | In a pipeline, a string starting with `$` or an object with `$` keys is evaluated as an expression, so a handler result like `{"$add": [1, 2]}` would be executed or rejected | Wrap every user value in `$literal` | test_fencing (result round-trips) |
 | 14 | Classify a rejected write by checking `cancel_requested` first | A zombie whose job was taken over (or terminal) but still flagged cancel would send a cancel-ack; harmless (fenced) but misreports | Order: fence changed → lost; terminal → drop; not running or lease past DB now → lost; then cancel | test_fencing |
 | 15 | Run the claim index check with the original random data | Due jobs sort first within each priority anyway, so `totalKeysExamined == 1` proved nothing about the `available_at` bound | Adversarial data (all top-priority keys delayed) and print `indexBounds`; both variants bounded | DSA.md, test_claim_query_uses_index |
+| 16 | Cancel as "step 1 pending→canceled, step 2 running→cancel_requested, else 409" | A job retried from running back to pending between the two steps matches neither and gets a false 409 | Repeat both steps until one matches or the job is terminal/missing | test_cancel |
+| 17 | Treat a DB error during heartbeat as "keep running until the next heartbeat succeeds" | A partitioned worker would keep executing indefinitely while another worker re-runs the job | Monotonic guard: lease declared lost once a full lease passes since the last renewal was sent; each heartbeat is bounded by `asyncio.timeout(LEASE/3)` | runner code review; crash/fencing tests cover the DB side |
 
 ## Plan adjustments
 
 - `retry.backoff` moved from Phase 4 into Phase 3: the claim pipeline's expired-lease `retry` branch needs it.
 - Fenced writes live in `services/fencing.py` (not listed in the plan's module tree) so `claim.py` only claims.
+- Running-job cancel returns 202 (accepted, worker will stop it); pending/blocked cancel returns 200.
 - Per the approved direction, the repair sweep is the only reconciliation path for children; workers do not propagate inline after a terminal write.
 
 ## Deferred extras

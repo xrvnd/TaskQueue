@@ -1,13 +1,15 @@
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
 from bson import ObjectId
 from bson.errors import InvalidId
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from taskqueue.core.clock import db_now
 from taskqueue.core.db import Db
-from taskqueue.domain.enums import JobStatus
+from taskqueue.domain.enums import TERMINAL, JobStatus
 from taskqueue.domain.schemas import JobCreate, JobOut, JobPage
 
 
@@ -103,3 +105,53 @@ async def list_jobs(
     page = docs[:limit]
     next_cursor = str(page[-1]["_id"]) if len(docs) > limit else None
     return JobPage(items=[to_out(d) for d in page], next_cursor=next_cursor)
+
+
+class CancelOutcome(StrEnum):
+    CANCELED = "canceled"
+    REQUESTED = "requested"
+    TERMINAL = "terminal"
+    NOT_FOUND = "not_found"
+
+
+async def cancel_job(db: Db, tenant_id: str, raw_id: str) -> tuple[CancelOutcome, JobOut | None]:
+    oid = parse_id(raw_id)
+    if oid is None:
+        return CancelOutcome.NOT_FOUND, None
+    # Each step is one conditional write; looping covers a job that changes state between them
+    # (e.g. claimed after step 1 missed, or retried back to pending after step 2 missed).
+    while True:
+        doc = await db.jobs.find_one_and_update(
+            {
+                "_id": oid,
+                "tenant_id": tenant_id,
+                "status": {"$in": [JobStatus.PENDING, JobStatus.BLOCKED]},
+            },
+            [
+                {
+                    "$set": {
+                        "status": JobStatus.CANCELED,
+                        "q": None,
+                        "propagated": False,
+                        "updated_at": "$$NOW",
+                    }
+                }
+            ],
+            return_document=ReturnDocument.AFTER,
+        )
+        if doc is not None:
+            return CancelOutcome.CANCELED, to_out(doc)
+        # A running job is stopped by its worker (heartbeat or finalize) or, if that worker is
+        # gone, by the claim pass once the lease expires.
+        doc = await db.jobs.find_one_and_update(
+            {"_id": oid, "tenant_id": tenant_id, "status": JobStatus.RUNNING},
+            [{"$set": {"cancel_requested": True, "updated_at": "$$NOW"}}],
+            return_document=ReturnDocument.AFTER,
+        )
+        if doc is not None:
+            return CancelOutcome.REQUESTED, to_out(doc)
+        doc = await db.jobs.find_one({"_id": oid, "tenant_id": tenant_id})
+        if doc is None:
+            return CancelOutcome.NOT_FOUND, None
+        if doc["status"] in TERMINAL:
+            return CancelOutcome.TERMINAL, to_out(doc)
