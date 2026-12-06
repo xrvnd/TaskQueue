@@ -64,3 +64,11 @@ async def api_tenant(db: Db, tenant: str) -> tuple[str, dict[str, str]]:
         }
     )
     return tenant, {"X-API-Key": key}
+
+
+@pytest_asyncio.fixture
+async def worker_tenant(db: Db, tenant: str) -> AsyncIterator[str]:
+    """A tenant real worker processes will serve: workers only probe tenants with a fairness doc."""
+    await db.fair_state.insert_one({"_id": tenant, "weight": 1, "vtime": 0.0})
+    yield tenant
+    await db.fair_state.delete_one({"_id": tenant})

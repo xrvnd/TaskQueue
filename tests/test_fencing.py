@@ -1,18 +1,22 @@
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 import pytest
 from pymongo.errors import ConnectionFailure
 
 from taskqueue.core.config import Settings
 from taskqueue.core.db import Db
-from taskqueue.services.claim import claim_one
+from taskqueue.services.claim import ClaimedJob, claim_one
 from taskqueue.services.fencing import (
     Rejection,
+    cancel_ack,
     classify_rejection,
     complete,
     fail,
     heartbeat,
+    release,
 )
 from taskqueue.worker import runner
 from taskqueue.worker.runner import Outcome, run_job
@@ -63,3 +67,38 @@ async def test_partitioned_worker_stops_its_handler(
     outcome = await asyncio.wait_for(run_job(db, job, fast, asyncio.Event()), 5)
     assert outcome == Outcome.DISCARDED
     assert time.monotonic() - started < fast.lease_seconds + 0.5
+
+
+WRITES: dict[str, Callable[[Db, ClaimedJob, Settings], Awaitable[object]]] = {
+    "heartbeat": lambda db, job, s: heartbeat(db, job, s),
+    "complete": lambda db, job, s: complete(db, job, "result"),
+    "fail": lambda db, job, s: fail(db, job, "boom", permanent=False, settings=s),
+    "cancel_ack": lambda db, job, s: cancel_ack(db, job),
+    "release": lambda db, job, s: release(db, job),
+}
+
+
+@pytest.mark.parametrize("breach", ["none", "stale_fence", "lease_expired", "not_running"])
+@pytest.mark.parametrize("write", list(WRITES))
+async def test_every_worker_write_is_fenced(
+    db: Db, tenant: str, settings: Settings, write: str, breach: str
+) -> None:
+    job_id = await make_job(db, tenant)
+    job = await claim_run(db, tenant, "W", settings)
+    assert job is not None
+    if breach == "stale_fence":
+        job = replace(job, fence=job.fence - 1)
+    elif breach == "lease_expired":
+        past = {"$dateSubtract": {"startDate": "$$NOW", "unit": "second", "amount": 1}}
+        await db.jobs.update_one({"_id": job_id}, [{"$set": {"lease_until": past}}])
+    elif breach == "not_running":
+        await db.jobs.update_one({"_id": job_id}, {"$set": {"status": "pending"}})
+    before = await get(db, job_id)
+
+    landed = await WRITES[write](db, job, settings)
+
+    if breach == "none":
+        assert landed, "control: a valid lease holder's write must land"
+    else:
+        assert not landed
+        assert await get(db, job_id) == before, "a rejected write must change nothing"

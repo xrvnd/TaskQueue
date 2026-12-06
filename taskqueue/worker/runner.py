@@ -9,6 +9,7 @@ from pymongo.errors import ConnectionFailure
 
 from taskqueue.core.config import Settings
 from taskqueue.core.db import Db
+from taskqueue.domain.enums import JobStatus
 from taskqueue.services.claim import ClaimedJob
 from taskqueue.services.fencing import (
     Rejection,
@@ -77,7 +78,7 @@ async def _shutdown_grace_over(stopping: asyncio.Event, grace: float) -> None:
     await asyncio.sleep(grace)
 
 
-async def _write(write: Callable[[], Awaitable[bool]], settings: Settings) -> bool:
+async def _write[T](write: Callable[[], Awaitable[T]], settings: Settings) -> T:
     """Retries a fenced write through DB blips. Safe to repeat: a duplicate cannot match twice."""
     deadline = time.monotonic() + settings.lease_seconds
     delay = 0.1
@@ -144,7 +145,11 @@ async def run_job(db: Db, job: ClaimedJob, settings: Settings, stopping: asyncio
             return Outcome.CANCELED
         log.warning("lease lost; handler stopped, result discarded")
         return Outcome.DISCARDED
-    if await _write(lambda: release(db, job), settings):
+    status = await _write(lambda: release(db, job), settings)
+    if status == JobStatus.PENDING:
         log.info("released on shutdown")
         return Outcome.RELEASED
+    if status == JobStatus.DEAD:
+        log.info("dead on shutdown: no attempts left")
+        return Outcome.FAILED
     return await _settle_rejection(db, job, log, settings)

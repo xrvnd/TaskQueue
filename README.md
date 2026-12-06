@@ -19,6 +19,11 @@ finished 36s after the kill, attempts=2, fence=2). It has not hung.
 
 Graceful stop: `docker compose stop worker-1` lets the current job finish within `SHUTDOWN_GRACE` (20s). Past that the
 job is handed back with a fenced release, and the container exits 0 before Compose's 30s `stop_grace_period`.
+The interrupted run stays counted as an attempt. With attempts left the job goes back to `pending`; on its final
+attempt it goes to `dead` with the error "released on worker shutdown", so a job never runs more than `max_attempts`
+times.
+
+`docker compose up --build --wait` returns once Mongo and the API are healthy (the API healthcheck calls `/health`).
 
 ## Tests
 
@@ -43,8 +48,6 @@ jobs, and short timings (2s lease, 0.1s backoff base, 1s cap).
 
 - **Expired leases are detected lazily** by the next claim pass on that tenant. `/stats` shows the job `running` until
   then, and recovery time ≈ lease + backoff.
-- **SIGTERM release keeps the attempt counted.** A job released on its last attempt is re-queued with its attempts
-  used up, so it gets one extra run before a failure makes it dead.
 - **Tenant order is a random shuffle** until SFQ weighted fairness lands (Phase 4).
 - **Concurrency tests use asyncio tasks in one process**; only the crash test uses real worker processes. The
   DB-level races are the same either way.

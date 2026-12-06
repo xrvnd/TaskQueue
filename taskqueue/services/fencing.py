@@ -117,23 +117,48 @@ async def cancel_ack(db: Db, job: ClaimedJob) -> bool:
     return res.modified_count == 1
 
 
-async def release(db: Db, job: ClaimedJob) -> bool:
-    """Hands the job back on shutdown. The attempt stays counted: the run did start."""
-    res = await db.jobs.update_one(
+SHUTDOWN_RELEASE = "released on worker shutdown"
+
+
+async def release(db: Db, job: ClaimedJob) -> JobStatus | None:
+    """Hands the job back on shutdown; returns the resulting status, or None if rejected.
+
+    The attempt stays counted (the run did start), so a job on its last attempt becomes dead
+    instead of pending: decided inside the update from the document's own counters.
+    """
+    exhausted = {"$gte": ["$attempts", "$max_attempts"]}
+    entry = {
+        "at": "$$NOW",
+        "worker_id": {"$literal": job.worker_id},
+        "attempt": "$attempts",
+        "message": SHUTDOWN_RELEASE,
+    }
+    doc = await db.jobs.find_one_and_update(
         _fenced(job, no_cancel=False),
         [
             {
                 "$set": {
-                    "status": JobStatus.PENDING,
-                    "q": "ready",
+                    "status": {"$cond": [exhausted, JobStatus.DEAD, JobStatus.PENDING]},
+                    "q": {"$cond": [exhausted, None, "ready"]},
                     "available_at": "$$NOW",
                     "lease_until": None,
+                    "propagated": {"$cond": [exhausted, False, "$propagated"]},
+                    "error": {"$cond": [exhausted, SHUTDOWN_RELEASE, "$error"]},
+                    "errors": {
+                        "$cond": [
+                            exhausted,
+                            {"$slice": [{"$concatArrays": ["$errors", [entry]]}, -10]},
+                            "$errors",
+                        ]
+                    },
                     "updated_at": "$$NOW",
                 }
             }
         ],
+        projection={"status": 1},
+        return_document=ReturnDocument.AFTER,
     )
-    return res.modified_count == 1
+    return JobStatus(doc["status"]) if doc else None
 
 
 async def classify_rejection(db: Db, job: ClaimedJob) -> Rejection:

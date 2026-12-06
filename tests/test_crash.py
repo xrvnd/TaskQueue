@@ -1,31 +1,11 @@
-import asyncio
-import os
-import sys
-from collections.abc import AsyncIterator
-
-import pytest_asyncio
-
 from taskqueue.core.db import Db
-from tests.helpers import get, make_job, wait_until
+from tests.helpers import get, make_job, spawn_worker, stop, wait_until
 
 
-async def _spawn(worker_id: str) -> asyncio.subprocess.Process:
-    env = os.environ | {"WORKER_ID": worker_id}
-    return await asyncio.create_subprocess_exec(sys.executable, "-m", "taskqueue.worker", env=env)
-
-
-@pytest_asyncio.fixture
-async def crash_tenant(db: Db, tenant: str) -> AsyncIterator[str]:
-    # Workers only probe tenants that have a fairness doc.
-    await db.fair_state.insert_one({"_id": tenant, "weight": 1, "vtime": 0.0})
-    yield tenant
-    await db.fair_state.delete_one({"_id": tenant})
-
-
-async def test_sigkilled_worker_job_finishes_elsewhere(db: Db, crash_tenant: str) -> None:
-    job_id = await make_job(db, crash_tenant, type="sleep", payload={"seconds": 1.5})
-    a = await _spawn("crash-A")
-    b: asyncio.subprocess.Process | None = None
+async def test_sigkilled_worker_job_finishes_elsewhere(db: Db, worker_tenant: str) -> None:
+    job_id = await make_job(db, worker_tenant, type="sleep", payload={"seconds": 1.5})
+    a = await spawn_worker("crash-A")
+    b = None
     try:
 
         async def running_on_a() -> bool:
@@ -36,17 +16,14 @@ async def test_sigkilled_worker_job_finishes_elsewhere(db: Db, crash_tenant: str
         a.kill()  # SIGKILL: no cleanup, no release; only the lease can recover the job.
         await a.wait()
 
-        b = await _spawn("crash-B")
+        b = await spawn_worker("crash-B")
 
         async def done() -> bool:
             return (await get(db, job_id))["status"] == "succeeded"
 
         await wait_until(done, within=20)
     finally:
-        for proc in (a, b):
-            if proc and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        await stop(a, b)
 
     doc = await get(db, job_id)
     assert doc["worker_id"] == "crash-B"

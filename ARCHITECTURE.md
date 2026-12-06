@@ -65,12 +65,13 @@ sort `priority desc, available_at asc` (served by `claim_ready`, see DSA.md). Th
 
 The worker executes only a doc returned `running` with its own `worker_id`. Settling an expired lease does not count
 as an attempt, because the attempt was counted when that run was claimed. A poison job is therefore dead after
-`max_attempts` runs. The one exception is a SIGTERM release on the last attempt: it re-queues a job whose attempts
-are already used up, so it gets one extra run (see README limitations).
+exactly `max_attempts` runs. That includes a SIGTERM release, which goes to dead on the final attempt (see Worker).
 
 ## Fencing (`services/fencing.py`)
 
-Every worker write filters on `{_id, fence, status:"running", lease_until > $$NOW}`. Success and failure also require
+Every worker-owned write (heartbeat, success, failure, cancel-ack, release) filters on
+`{_id, fence, status:"running", lease_until > $$NOW}` in the same single-document update, so the check and the write
+cannot be separated. `test_every_worker_write_is_fenced` checks each write against each breach. Success and failure also require
 `cancel_requested:false`, so a cancel that lands first wins. When a write matches nothing, the worker re-reads the job
 to *explain* it: fence changed → lost lease; terminal → drop; not running or lease past DB time → lost lease;
 cancel requested → send the (fenced) cancel-ack. All user values go into pipelines through `$literal`.
@@ -83,7 +84,9 @@ cancel requested → send the (fenced) cancel-ack. All user values go into pipel
   has passed locally (monotonic) since the last renewal was sent, so a partitioned worker stops its handler.
 - A finished handler wins over a simultaneous signal: the fenced write decides.
 - SIGTERM: stop claiming. The current job gets `SHUTDOWN_GRACE` (below Compose `stop_grace_period`), then it is
-  cancelled and handed back with a fenced release. The attempt stays counted.
+  cancelled and handed back with a fenced release. The attempt stays counted, so the release decides inside the update,
+  from the document's own counters: `attempts < max_attempts` → pending (available now); otherwise → dead, recording
+  "released on worker shutdown".
 - DB errors in the loop: capped, jittered exponential backoff. The worker never exits on a DB blip.
 - Tenant order is a shuffle until SFQ fairness lands in Phase 4.
 

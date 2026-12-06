@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -43,3 +45,16 @@ async def get(db: Db, job_id: ObjectId) -> dict[str, Any]:
     doc = await db.jobs.find_one({"_id": job_id})
     assert doc is not None
     return doc
+
+
+async def spawn_worker(worker_id: str) -> asyncio.subprocess.Process:
+    """A real worker process against the test DB (short timings come from the tests env)."""
+    env = os.environ | {"WORKER_ID": worker_id}
+    return await asyncio.create_subprocess_exec(sys.executable, "-m", "taskqueue.worker", env=env)
+
+
+async def stop(*procs: asyncio.subprocess.Process | None) -> None:
+    for proc in procs:
+        if proc and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
