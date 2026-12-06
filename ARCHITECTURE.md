@@ -100,4 +100,21 @@ cancel requested → send the (fenced) cancel-ack. All user values go into pipel
 The two steps run in a loop, so a job that changes state between them (claimed, or retried back to pending) is
 handled rather than misreported as 409.
 
-Fairness, DLQ, DAG and cron sections are added with the phases that implement them.
+## Retries (`services/retry.py`)
+
+- **Delay after the N-th failed run:** `min(cap, base × 2^(N−1)) × U(0.5, 1.0)`, with `BACKOFF_BASE` and
+  `BACKOFF_CAP` from env.
+- **Where the formula lives:** the worker uses the pure function `backoff()`. The claim pipeline's expired-lease
+  branch uses `backoff_ms_expr()`, the same formula as an aggregation expression (`$pow`, `$rand`). One test runs
+  both and checks they agree.
+- **Failure sources:**
+  - a handler exception;
+  - `timeout_seconds` exceeded (`asyncio.wait_for`, monotonic);
+  - lease expiry, settled by the next claim pass.
+- **`PermanentError`:** goes to dead immediately.
+- **Attempts exhausted:** the job goes to dead. Attempts are counted at claim time, so a poison job runs exactly
+  `max_attempts` times.
+- **Error history:** each error is `{at ($$NOW), worker_id, attempt, message}`. Only the last 10 are kept
+  (`$slice: -10`), and `error` holds the latest message.
+
+DLQ, fairness, DAG and cron sections are added with the phases that implement them.
