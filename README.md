@@ -13,7 +13,12 @@ curl -X POST localhost:8000/jobs -H 'X-API-Key: demo-key-acme' -H 'Content-Type:
      -d '{"type":"echo","payload":{"hello":"world"}}'
 ```
 
-Crash demo: `docker compose kill -s SIGKILL worker-2`. Its job is re-run elsewhere after its lease expires.
+Crash demo: `docker compose kill -s SIGKILL worker-2`. Its job is re-run on another worker once the lease expires.
+With the default `LEASE_SECONDS=30` that takes about 30–35s plus the job's own runtime (measured: a 5s `sleep` job
+finished 36s after the kill, attempts=2, fence=2). It has not hung.
+
+Graceful stop: `docker compose stop worker-1` lets the current job finish within `SHUTDOWN_GRACE` (20s). Past that the
+job is handed back with a fenced release, and the container exits 0 before Compose's 30s `stop_grace_period`.
 
 ## Tests
 
@@ -33,3 +38,13 @@ jobs, and short timings (2s lease, 0.1s backoff base, 1s cap).
   Raise `PermanentError` to fail without retry.
 - **At-least-once:** a handler may run more than once. Only the run holding the current fence and a live lease can
   save a result, so side effects outside TaskQueue must be idempotent (e.g. keyed by job id).
+
+## Known limitations
+
+- **Expired leases are detected lazily** by the next claim pass on that tenant. `/stats` shows the job `running` until
+  then, and recovery time ≈ lease + backoff.
+- **SIGTERM release keeps the attempt counted.** A job released on its last attempt is re-queued with its attempts
+  used up, so it gets one extra run before a failure makes it dead.
+- **Tenant order is a random shuffle** until SFQ weighted fairness lands (Phase 4).
+- **Concurrency tests use asyncio tasks in one process**; only the crash test uses real worker processes. The
+  DB-level races are the same either way.

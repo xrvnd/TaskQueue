@@ -65,7 +65,8 @@ sort `priority desc, available_at asc` (served by `claim_ready`, see DSA.md). Th
 
 The worker executes only a doc returned `running` with its own `worker_id`. Settling an expired lease does not count
 as an attempt, because the attempt was counted when that run was claimed. A poison job is therefore dead after
-exactly `max_attempts` runs.
+`max_attempts` runs. The one exception is a SIGTERM release on the last attempt: it re-queues a job whose attempts
+are already used up, so it gets one extra run (see README limitations).
 
 ## Fencing (`services/fencing.py`)
 

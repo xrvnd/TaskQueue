@@ -12,6 +12,7 @@ from taskqueue.services.claim import (
     ClaimedJob,
     claim_filter,
     claim_one,
+    claim_pipeline,
     is_run_for,
 )
 from tests.helpers import make_job
@@ -27,7 +28,7 @@ def _plan_nodes(explain: dict[str, Any]) -> list[dict[str, Any]]:
     return nodes
 
 
-async def test_claim_query_uses_index(db: Db, tenant: str) -> None:
+async def test_claim_query_uses_index(db: Db, tenant: str, settings: Settings) -> None:
     now = await db_now(db)
     docs = []
     for i in range(300):
@@ -42,9 +43,16 @@ async def test_claim_query_uses_index(db: Db, tenant: str) -> None:
         docs.append(doc)
     await db.jobs.insert_many(docs)
 
+    # Explain the exact command the worker sends (explain never applies the update).
     explain = await db.command(
         "explain",
-        {"find": "jobs", "filter": claim_filter(tenant), "sort": dict(CLAIM_SORT), "limit": 1},
+        {
+            "findAndModify": "jobs",
+            "query": claim_filter(tenant),
+            "sort": dict(CLAIM_SORT),
+            "update": claim_pipeline("explain", settings),
+            "new": True,
+        },
         verbosity="executionStats",
     )
     nodes = _plan_nodes(explain)

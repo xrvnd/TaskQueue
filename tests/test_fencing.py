@@ -1,3 +1,9 @@
+import asyncio
+import time
+
+import pytest
+from pymongo.errors import ConnectionFailure
+
 from taskqueue.core.config import Settings
 from taskqueue.core.db import Db
 from taskqueue.services.claim import claim_one
@@ -8,6 +14,8 @@ from taskqueue.services.fencing import (
     fail,
     heartbeat,
 )
+from taskqueue.worker import runner
+from taskqueue.worker.runner import Outcome, run_job
 from tests.helpers import claim_run, get, make_job, wait_until
 
 
@@ -35,3 +43,23 @@ async def test_zombie_worker_cannot_write_after_takeover(
     assert doc["status"] == "succeeded"
     assert doc["result"] == {"by": "B"}
     assert doc["fence"] == 2
+
+
+async def test_partitioned_worker_stops_its_handler(
+    db: Db, tenant: str, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fast = settings.model_copy(update={"lease_seconds": 0.6})
+    await make_job(db, tenant, type="sleep", payload={"seconds": 30})
+    job = await claim_run(db, tenant, "P", fast)
+    assert job is not None
+
+    async def unreachable(*_: object) -> None:
+        raise ConnectionFailure("network partition")
+
+    monkeypatch.setattr(runner, "heartbeat", unreachable)
+    # No heartbeat can land, so after one lease of local (monotonic) time the worker must assume
+    # another worker may own the job and stop, instead of running its 30s handler to the end.
+    started = time.monotonic()
+    outcome = await asyncio.wait_for(run_job(db, job, fast, asyncio.Event()), 5)
+    assert outcome == Outcome.DISCARDED
+    assert time.monotonic() - started < fast.lease_seconds + 0.5

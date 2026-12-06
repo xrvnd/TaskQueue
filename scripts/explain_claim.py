@@ -9,7 +9,7 @@ from typing import Any
 from taskqueue.core.clock import db_now
 from taskqueue.core.config import get_settings
 from taskqueue.core.db import connect, ensure_indexes
-from taskqueue.services.claim import CLAIM_SORT, claim_filter
+from taskqueue.services.claim import CLAIM_SORT, claim_filter, claim_pipeline
 
 TENANTS = ["acme", "globex", "initech"]
 N = 100_000
@@ -93,6 +93,19 @@ async def main() -> None:
             verbosity="executionStats",
         )
         out[name] = summarize(explain)
+    # The command the worker actually sends; explain does not apply the update.
+    explain = await db.command(
+        "explain",
+        {
+            "findAndModify": "jobs",
+            "query": claim_filter("acme"),
+            "sort": dict(CLAIM_SORT),
+            "update": claim_pipeline("explain", settings),
+            "new": True,
+        },
+        verbosity="executionStats",
+    )
+    out["findAndModify_expr_NOW"] = summarize(explain)
     print(json.dumps(out, indent=2, default=str))
     await client.drop_database("taskqueue_explain")
     await client.close()
