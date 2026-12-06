@@ -46,8 +46,11 @@ jobs, and short timings (2s lease, 0.1s backoff base, 1s cap).
 
 ## Known limitations
 
-- **Expired leases are detected lazily** by the next claim pass on that tenant. `/stats` shows the job `running` until
-  then, and recovery time ≈ lease + backoff.
-- **Tenant order is a random shuffle** until SFQ weighted fairness lands (Phase 4).
+- **Expired leases are detected lazily** by the next claim pass on that tenant. Recovery time ≈ lease + backoff.
+- **Fairness counts jobs, not cost.** A worker crash between a claim and its fairness charge leaves that one claim
+  uncharged (no reservation protocol, by design). Stale snapshots can skew one round by up to the number of workers.
+- **Idle tenants are probed on every pick** (one index probe each), because they sort first. Fine for a few tenants;
+  the scaling path is in DECISIONS.md.
+- **`/stats` shows an expired lease as `running`** until the next claim pass on that tenant settles it.
 - **Concurrency tests use asyncio tasks in one process**; only the crash test uses real worker processes. The
   DB-level races are the same either way.

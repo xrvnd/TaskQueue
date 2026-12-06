@@ -7,40 +7,19 @@ from pymongo.errors import PyMongoError
 
 from taskqueue.core.config import Settings, get_settings
 from taskqueue.core.db import Db, connect
-from taskqueue.services.claim import ClaimedJob, claim_one, is_run_for
+from taskqueue.services.fairness import claim_next
 from taskqueue.worker.runner import run_job
 
 log = logging.getLogger("taskqueue.worker")
 
 
-async def _tenant_order(db: Db) -> list[str]:
-    tenants = [
-        str(d["_id"]) async for d in db.fair_state.find({"_id": {"$ne": "global"}}, {"_id": 1})
-    ]
-    random.shuffle(tenants)
-    return tenants
-
-
 async def work_once(db: Db, settings: Settings, stopping: asyncio.Event) -> bool:
-    """Probes tenants until one run is executed. Returns False when nothing was runnable."""
-    for tenant_id in await _tenant_order(db):
-        while not stopping.is_set():
-            doc = await claim_one(db, tenant_id, settings.worker_id, settings)
-            if doc is None:
-                break
-            if is_run_for(doc, settings.worker_id):
-                await run_job(db, ClaimedJob.from_doc(doc), settings, stopping)
-                return True
-            # An expired lease was settled (retry/dead/cancel); the tenant may have more work.
-            log.info(
-                "expired lease settled as %s job_id=%s tenant_id=%s worker_id=%s fence=%s",
-                doc["status"],
-                doc["_id"],
-                tenant_id,
-                settings.worker_id,
-                doc["fence"],
-            )
-    return False
+    """Claims and runs one job. Returns False when no tenant had anything runnable."""
+    job = await claim_next(db, settings.worker_id, settings)
+    if job is None:
+        return False
+    await run_job(db, job, settings, stopping)
+    return True
 
 
 async def _pause(stopping: asyncio.Event, seconds: float) -> None:

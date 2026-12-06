@@ -27,13 +27,10 @@ def parse_id(raw: str) -> ObjectId | None:
         return None
 
 
-async def create_job(
-    db: Db, tenant_id: str, body: JobCreate, idempotency_key: str | None
-) -> tuple[JobOut, bool]:
-    """Returns (job, created). The unique idempotency index makes concurrent replays converge."""
-    now = await db_now(db)
+def new_job_doc(tenant_id: str, body: JobCreate, now: datetime) -> dict[str, Any]:
+    """A fresh pending job; `now` must be DB time (db_now), never the caller's clock."""
     run_at: datetime = body.run_at or now + timedelta(seconds=body.delay_seconds or 0)
-    doc: dict[str, Any] = {
+    return {
         "tenant_id": tenant_id,
         "type": body.type,
         "payload": body.payload,
@@ -60,6 +57,13 @@ async def create_job(
         "created_at": now,
         "updated_at": now,
     }
+
+
+async def create_job(
+    db: Db, tenant_id: str, body: JobCreate, idempotency_key: str | None
+) -> tuple[JobOut, bool]:
+    """Returns (job, created). The unique idempotency index makes concurrent replays converge."""
+    doc = new_job_doc(tenant_id, body, await db_now(db))
     if idempotency_key:
         doc["idempotency_key"] = idempotency_key
     try:

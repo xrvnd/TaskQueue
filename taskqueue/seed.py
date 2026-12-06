@@ -4,6 +4,7 @@ import logging
 
 from taskqueue.core.config import get_settings
 from taskqueue.core.db import connect, ensure_indexes
+from taskqueue.services.fairness import register_tenant
 
 log = logging.getLogger("taskqueue.seed")
 
@@ -19,7 +20,7 @@ async def main() -> None:
             ("initech", settings.seed_key_initech, 3),
         ]
         for tenant_id, key, weight in demo:
-            # $set on weight, $setOnInsert on vtime: re-seeding never resets fairness state.
+            # Re-seeding updates weight and key but never resets fairness state.
             await db.tenants.update_one(
                 {"_id": tenant_id},
                 {
@@ -31,12 +32,7 @@ async def main() -> None:
                 },
                 upsert=True,
             )
-            await db.fair_state.update_one(
-                {"_id": tenant_id},
-                {"$set": {"weight": weight}, "$setOnInsert": {"vtime": 0.0}},
-                upsert=True,
-            )
-        await db.fair_state.update_one({"_id": "global"}, {"$setOnInsert": {"V": 0.0}}, upsert=True)
+            await register_tenant(db, tenant_id, weight)
         log.info("seeded %d tenants", len(demo))
     finally:
         await client.close()

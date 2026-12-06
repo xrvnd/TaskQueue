@@ -88,7 +88,7 @@ cancel requested → send the (fenced) cancel-ack. All user values go into pipel
   from the document's own counters: `attempts < max_attempts` → pending (available now); otherwise → dead, recording
   "released on worker shutdown".
 - DB errors in the loop: capped, jittered exponential backoff. The worker never exits on a DB blip.
-- Tenant order is a shuffle until SFQ fairness lands in Phase 4.
+- Each pick goes through `fairness.claim_next` (weighted fair tenant order, see Fairness).
 
 ## Cancel (`POST /jobs/{id}/cancel`)
 
@@ -135,4 +135,17 @@ handled rather than misreported as 409.
   always equals the sum.
 - **Known lag:** an expired lease still counts as `running` until the next claim pass settles it.
 
-Fairness, DAG and cron sections are added with the phases that implement them.
+## Fairness (`services/fairness.py`)
+
+Start-time fair queueing across tenants. The full algorithm, invariants, the 1:1:3 worked example and the change
+made during implementation are in [DECISIONS.md](DECISIONS.md#weighted-fairness-start-time-fair-queueing-sfq).
+- One `fair_state` document per pool holds `V` and `{weight, vtime, backlogged}` for every tenant. A charge is one
+  atomic pipeline update on it.
+- **Pick:** order tenants by start tag (`vtime` if backlogged, else `max(vtime, V)`), then probe each with the atomic
+  claim. The first run wins.
+- **Charge:** only after a successful claim: `vtime = S + 1/weight`, `V = max(V, min(S, least backlogged vtime))`.
+- **Skipping:** a probe that finds nothing eligible (empty, delayed-only or blocked-only) costs no charge and marks
+  the tenant idle, so it cannot bank credit.
+- **Tenants:** `seed` registers the demo tenants with `register_tenant`. Re-seeding keeps fairness state.
+
+DAG and cron sections are added with the phases that implement them.

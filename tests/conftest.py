@@ -10,6 +10,7 @@ from taskqueue import seed
 from taskqueue.api.app import create_app
 from taskqueue.core.config import Settings, get_settings
 from taskqueue.core.db import Db, connect
+from taskqueue.services.fairness import DEFAULT_POOL, register_tenant
 
 
 @pytest.fixture(scope="session")
@@ -69,6 +70,15 @@ async def api_tenant(db: Db, tenant: str) -> tuple[str, dict[str, str]]:
 @pytest_asyncio.fixture
 async def worker_tenant(db: Db, tenant: str) -> AsyncIterator[str]:
     """A tenant real worker processes will serve: workers only probe tenants with a fairness doc."""
-    await db.fair_state.insert_one({"_id": tenant, "weight": 1, "vtime": 0.0})
+    await register_tenant(db, tenant, 1)
     yield tenant
-    await db.fair_state.delete_one({"_id": tenant})
+    await db.fair_state.update_one(
+        {"_id": DEFAULT_POOL},
+        [
+            {
+                "$set": {
+                    "tenants": {"$unsetField": {"field": {"$literal": tenant}, "input": "$tenants"}}
+                }
+            }
+        ],
+    )

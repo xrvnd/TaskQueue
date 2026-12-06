@@ -26,46 +26,65 @@ Every AI suggestion is reviewed before commit; corrections are recorded as they 
 | 20 | No API healthcheck in Compose | `up --wait` returned before uvicorn listened, so the first request failed (seen in the Phase 3 gate) | Stdlib `urllib` healthcheck on `/health` (slim image has no curl) | `docker compose up --build --wait`, API `healthy` |
 | 21 | Fenced writes asserted by a few spot tests | No single proof that *every* worker write checks fence, running status and lease (raised in review) | Matrix test: 5 writes × {valid, stale fence, expired lease, not running}; a rejected write must leave the doc byte-identical | test_fencing::test_every_worker_write_is_fenced |
 | 22 | SFQ with per-tenant docs plus a separate `{_id:"global", V}` doc | A charge (tenant vtime) and the V advance were two writes on two documents, so they were not atomic | One pool document holds V and every tenant's vtime; the charge is one pipeline update | test_fairness |
+| 23 | SFQ snapped every charge to V (`S = max(vtime, V)`) | Under concurrent workers V runs ahead of tenants that are still backlogged, and the snap throws away their owed service on every charge. With weights 1:1:3 and 3 claimers, C got 29 of 300 claims instead of 180; 1 claimer gave the exact 180/60/60. **AI miss:** the "checked before implementing" simulation was serial only and never modelled concurrent charges | Snap only tenants that were idle: a `backlogged` flag set by a charge and cleared when a probe finds nothing eligible (SFQ's actual rule) | test_fairness::test_weighted_shares_under_concurrent_claimers (fails on v1) |
+| 24 | V advanced as `max(V, S)` (largest start tag charged) | Under concurrency V overshot backlogged tenants, so a newcomer joining at V waited behind them: its first claim came at position 10 instead of about 1 | `V := max(V, min(S, least backlogged vtime))`; keeps the invariant V ≤ every backlogged vtime, and serial behaviour is unchanged | test_fairness::test_late_tenant_is_not_starved |
 
-## Weighted fairness: start-time fair queueing (SFQ), agreed before implementation
+## Weighted fairness: start-time fair queueing (SFQ)
+
+> **Changed during implementation (needs sign-off).** The version agreed before implementation (commit 2a14afd)
+> had two rules: snap *every* charge to V (`S = max(vtime, V)`), and advance `V = max(V, S)`. Both are correct for
+> one serial scheduler. With concurrent workers they failed the required property: weights 1:1:3 got
+> **137 / 134 / 29** claims out of 300 instead of 60/60/180, while one claimer gave exactly 180/60/60. The
+> implemented algorithm below changes those two rules (#23, #24). The serial behaviour and the 1:1:3 worked example
+> are unchanged.
 
 **State: one document per scheduling pool** (`fair_state`, `_id: "default"`):
-`{_id, V, tenants: {<tenant_id>: {weight, vtime}}}`. Global V and every tenant's virtual time live in the *same*
-document, so one pipeline update reads and writes them atomically. (The original plan kept V in a separate
-`global` doc, so a charge and its V advance were two writes; corrected below as #22.)
+`{_id, V, tenants: {<tenant_id>: {weight, vtime, backlogged}}}`. V and every tenant's state are in the same
+document, so a charge reads and writes them in one atomic update (#22).
 
 **Definitions**
-- `vtime_t` is the *finish tag* of tenant t's last charged claim: how much weighted service t has received.
-- A tenant's *start tag* for its next claim is `S_t = max(vtime_t, V)`.
-- **V (global virtual time)** is the largest start tag charged so far. It only advances inside a charge,
-  `V := max(V, S_t)`, so it is monotone and never moves on reads, probes, idle polls or expired-lease settlements.
+- `vtime_t` is the *finish tag* of tenant t's last charged claim: the weighted service t has received.
+- `backlogged_t` is true from t's first charged claim until a probe finds nothing eligible for t.
+- **Start tag** of t's next claim: `S_t = vtime_t` if backlogged, else `max(vtime_t, V)`. Only a tenant that was
+  idle restarts at V. This is SFQ's rule: a flow that *becomes* backlogged starts at `max(F_prev, V)`.
+- **V (global virtual time)** is the system's current virtual time: it never exceeds the finish tag of any
+  backlogged tenant. It only moves inside a charge and is monotone.
 
 **Selection.** Read the pool doc once. Order tenants by `(S_t, tenant_id)` ascending; the id tie-break makes the
 order deterministic. Probe in that order with the atomic claim (`claim_one`). The first probe that starts a run wins.
-- A tenant with no eligible job returns None and is skipped at the cost of one index probe. "Eligible" is exactly
-  the claim filter (`q:"ready"` and `available_at <= $$NOW`), so delayed jobs (future `available_at`) and blocked
-  jobs (no `q`) never make a tenant look backlogged, and it is never charged.
+- A probe that finds nothing eligible skips the tenant: no charge, and if it was backlogged, `mark_idle` clears the
+  flag. "Eligible" is exactly the claim filter (`q:"ready"` and `available_at <= $$NOW`), so delayed jobs (future
+  `available_at`) and blocked jobs (no `q`) never make a tenant look backlogged.
 - Probes that only settle an expired lease (retry/dead/cancel) are not runs: no charge, and the probe moves to the
   same tenant's next job.
 - If every tenant is empty the worker idles with jitter. If only one tenant has work, it gets every claim: no
   capacity is wasted.
 
 **Charge (only after a successful claim).** One pipeline update on the pool doc:
-`S := max(tenants[t].vtime, V)`; `tenants[t].vtime := S + 1/tenants[t].weight`; `V := max(V, S)`.
-It reads `vtime` and `V` from the document at write time, not from the selection snapshot, so concurrent charges
-never lose an update. Tenant ids are addressed with `$getField`/`$setField`, never interpolated into field paths.
+1. `S := vtime_t if backlogged_t else max(vtime_t, V)`
+2. `vtime_t := S + 1/weight_t`; `backlogged_t := true`
+3. `V := max(V, min(S, least vtime among backlogged tenants))`
+
+It reads `vtime`, `backlogged` and `V` from the document at write time, not from the selection snapshot, so
+concurrent charges never lose an update. Tenant ids are addressed with `$getField`/`$setField`, never interpolated
+into field paths.
 
 **Invariants**
-1. Every started run is charged exactly once, except a worker crash between claim and charge (below).
-2. V is monotone, and `vtime_t` only grows, by exactly `1/weight_t` per charged claim.
-3. **No banked credit.** An idle tenant's `vtime` falls behind V, and its next start tag is snapped up to V. It
-   rejoins level with the least-served backlogged tenant, never behind them.
+1. **V ≤ vtime of every backlogged tenant, at all times.** This is the invariant v1 broke.
+   - A charge keeps it, because of the cap in step 3.
+   - `mark_idle` only removes a tenant from the backlogged set.
+   - A new tenant joins idle.
+2. **No banked credit.** An idle tenant's next start tag is snapped up to V. By invariant 1 it rejoins no further
+   ahead than the least-served backlogged tenant.
+3. **A backlogged tenant never loses service it is owed.** It is never snapped, so its start tag is its own finish
+   tag, and every claim advances it by exactly `1/weight`.
 4. **Weighted share.** For continuously backlogged tenants, claims are proportional to weight: picking the minimum
-   start tag keeps their finish tags within one increment of each other.
-5. Priority and age only order jobs *inside* the chosen tenant (the claim index sort). A tenant cannot use priority
+   start tag keeps their finish tags within one increment of each other (plus the bounded skew below).
+5. Every started run is charged exactly once, except a worker crash between claim and charge (limitation below).
+6. Priority and age only order jobs *inside* the chosen tenant (the claim index sort). A tenant cannot use priority
    to jump ahead of other tenants.
 
-**Worked example, weights A=1, B=1, C=3** (increments 1, 1, 1/3; all start at 0, V=0):
+**Worked example, weights A=1, B=1, C=3** (increments 1, 1, 1/3; everyone starts idle, V=0):
 
 | claim | start tags A / B / C | pick | after charge |
 |---|---|---|---|
@@ -76,23 +95,32 @@ never lose an update. Tenant ids are addressed with `$getField`/`$setField`, nev
 | 5 | 1 / 1 / 2/3 | C | C.vtime=1, V=2/3 |
 | 6 | 1 / 1 / 1 | A | A.vtime=2, V=1 |
 
-Every 5 claims: A 1, B 1, C 3, which is 20/20/60. Checked with an exact-fraction simulation before implementing:
-- 1,000 claims give exactly 20/20/60.
-- A tenant idle for 300 claims gets 21 of the next 100 (fair share 20), with no burst.
-- A weight-1 tenant arriving behind a backlog is served at claims 1, 7, 13, 19 and 25.
+Every 5 claims: A 1, B 1, C 3, which is 20/20/60. The implementation reproduces this trace exactly when claims are
+serial: checked against the real `charge` / `tenant_order` on MongoDB.
 
 **Concurrency**
-- Workers select from a possibly stale snapshot, so up to W workers (3) can pick the same tenant in one round.
-  Each of those claims is still charged atomically. The next read sees the charges, so the skew is bounded by W per
-  round and the long-run shares are unaffected.
-- All charges serialize on one small document. That is fine at demo scale. To scale out, shard pools, or keep a
-  per-tenant ready-count hint so empty tenants are skipped without a probe.
+- Workers select from a possibly stale snapshot, so up to W workers can pick the same tenant in one round. Each of
+  those claims is still charged atomically against the live document.
+- Invariant 1 means a stale pick can make the picked tenant run ahead. It can no longer push V past the others,
+  so the skew is bounded by about W per round and does not accumulate.
+- Evidence: `test_weighted_shares_under_concurrent_claimers` (6 concurrent claimers, 1,000 claims, ±5 pts) failed
+  on v1 and passes on the implemented version 5 runs in a row.
 
-**Known limitation: crash gap between claim and charge.** Claim and charge are separate writes; there is no
-reservation protocol, by agreement. A worker that crashes after claiming but before charging leaves that one run
-uncharged: a bounded under-charge of one claim per crash. Fairness counts jobs, not job cost.
-
-**Cost per pick:** one pool read, O(T log T) sort, up to T index probes of O(log n) each.
+**Known limitations**
+- **Crash gap between claim and charge.** Claim and charge are separate writes; there is no reservation protocol,
+  by agreement. A worker that crashes after claiming but before charging leaves that one run uncharged: a bounded
+  under-charge of one claim per crash.
+- **`mark_idle` is a separate write.** If a crash loses it, a tenant stays flagged backlogged while idle. When it
+  returns it continues from its old vtime, and invariant 1 still caps V. So at worst it gets a small burst bounded
+  by how far behind V it was.
+- **Fairness counts jobs, not job cost.**
+- **Cost per pick:**
+  - one pool read and an O(T log T) sort;
+  - up to T index probes of O(log n) each;
+  - a charge whose cap scans the T tenant entries.
+  Idle tenants sort at or below V, so each pick probes them first: O(idle T) empty probes per claim, plus one
+  conditional write when a tenant drains. All charges serialize on one small document. That is fine at demo scale.
+  To scale out, shard pools, or keep a per-tenant ready-count hint so empty tenants are skipped without a probe.
 
 ## Plan adjustments
 
@@ -100,6 +128,8 @@ uncharged: a bounded under-charge of one claim per crash. Fairness counts jobs, 
 - Fenced writes live in `services/fencing.py` (not listed in the plan's module tree) so `claim.py` only claims.
 - Running-job cancel returns 202 (accepted, worker will stop it); pending/blocked cancel returns 200.
 - Per the approved direction, the repair sweep is the only reconciliation path for children; workers do not propagate inline after a terminal write.
+- `/stats` returns per-status counts and a total, as in the plan. The assessment brief itself was not available to
+  check for further required fields.
 
 ## Deferred extras
 
