@@ -16,3 +16,16 @@ Every AI suggestion is reviewed before commit; corrections are recorded as they 
 | 10 | Plan assumed work could be committed from the TaskQueue folder | Folder sat inside an unrelated parent git repo | `git init` inside TaskQueue before the first commit | `git rev-parse --show-toplevel` |
 | 11 | Foundation made `/health` authed to give the 401 tests a target | Health probes (Docker, load balancers) can't carry tenant keys; the plan specified a plain DB ping | `/health` is public and pings the DB (503 when down); 401 tests target `/jobs` | test_health, test_auth |
 | 12 | `db_now()` returned `hello.localTime` as-is, assuming `tz_aware=True` applied | `db.command` decodes with default codec options, so the value was naive and would break comparisons with aware datetimes | Normalise to UTC-aware in `clock.py`, covered by `test_db_now_is_utc_aware` | test_health |
+| 13 | Put user-supplied values (result, error message, worker id) straight into update pipelines | In a pipeline, a string starting with `$` or an object with `$` keys is evaluated as an expression, so a handler result like `{"$add": [1, 2]}` would be executed or rejected | Wrap every user value in `$literal` | test_fencing (result round-trips) |
+| 14 | Classify a rejected write by checking `cancel_requested` first | A zombie whose job was taken over (or terminal) but still flagged cancel would send a cancel-ack; harmless (fenced) but misreports | Order: fence changed → lost; terminal → drop; not running or lease past DB now → lost; then cancel | test_fencing |
+| 15 | Run the claim index check with the original random data | Due jobs sort first within each priority anyway, so `totalKeysExamined == 1` proved nothing about the `available_at` bound | Adversarial data (all top-priority keys delayed) and print `indexBounds`; both variants bounded | DSA.md, test_claim_query_uses_index |
+
+## Plan adjustments
+
+- `retry.backoff` moved from Phase 4 into Phase 3: the claim pipeline's expired-lease `retry` branch needs it.
+- Fenced writes live in `services/fencing.py` (not listed in the plan's module tree) so `claim.py` only claims.
+- Per the approved direction, the repair sweep is the only reconciliation path for children; workers do not propagate inline after a terminal write.
+
+## Deferred extras
+
+(none yet)

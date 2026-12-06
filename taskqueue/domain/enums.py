@@ -14,3 +14,6 @@ class FailurePolicy(StrEnum):
     CANCEL = "cancel"
     HOLD = "hold"
     CONTINUE = "continue"
+
+
+TERMINAL = frozenset({JobStatus.SUCCEEDED, JobStatus.DEAD, JobStatus.CANCELED})

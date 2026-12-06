@@ -1,9 +1,20 @@
+import asyncio
+import uuid
 from datetime import timedelta
 from typing import Any
 
 from taskqueue.core.clock import db_now
+from taskqueue.core.config import Settings
 from taskqueue.core.db import Db
-from taskqueue.services.claim import CLAIM_INDEX, CLAIM_SORT, claim_filter
+from taskqueue.services.claim import (
+    CLAIM_INDEX,
+    CLAIM_SORT,
+    ClaimedJob,
+    claim_filter,
+    claim_one,
+    is_run_for,
+)
+from tests.helpers import make_job
 
 
 def _plan_nodes(explain: dict[str, Any]) -> list[dict[str, Any]]:
@@ -45,3 +56,23 @@ async def test_claim_query_uses_index(db: Db, tenant: str) -> None:
     assert stats["nReturned"] == 1
     assert stats["totalDocsExamined"] == 1
     assert stats["totalKeysExamined"] <= 3
+
+
+async def test_concurrent_claimers_claim_each_job_exactly_once(db: Db, settings: Settings) -> None:
+    jobs_per_round, claimers = 100, 50
+    for round_ in range(20):
+        tenant = f"claim-race-{round_}-{uuid.uuid4().hex[:6]}"
+        ids = {await make_job(db, tenant, payload={"n": i}) for i in range(jobs_per_round)}
+
+        async def claimer(worker: str, tenant: str = tenant) -> list[ClaimedJob]:
+            got = []
+            while (doc := await claim_one(db, tenant, worker, settings)) is not None:
+                assert is_run_for(doc, worker)
+                got.append(ClaimedJob.from_doc(doc))
+            return got
+
+        results = await asyncio.gather(*(claimer(f"w{i}") for i in range(claimers)))
+        claimed = [j for batch in results for j in batch]
+        assert len(claimed) == jobs_per_round, "a job was lost or claimed twice"
+        assert {j.id for j in claimed} == ids
+        assert all(j.fence == 1 and j.attempts == 1 for j in claimed)
