@@ -41,6 +41,27 @@ services:
       seed:
         condition: service_completed_successfully
 
+  worker-1: &worker
+    <<: *app
+    command: ["python", "-m", "taskqueue.worker"]
+    environment:
+      WORKER_ID: worker-1
+    # Longer than SHUTDOWN_GRACE so a SIGTERMed worker can finish or release its job.
+    stop_grace_period: 30s
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  worker-2:
+    <<: *worker
+    environment:
+      WORKER_ID: worker-2
+
+  worker-3:
+    <<: *worker
+    environment:
+      WORKER_ID: worker-3
+
   tests:
     profiles: ["test"]
     build:
