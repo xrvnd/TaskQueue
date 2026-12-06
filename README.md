@@ -98,6 +98,9 @@ first 240: {'acme': '20.0%', 'globex': '20.0%', 'initech': '60.0%'}
 initech's last job finished at position 249
 ```
 
+(A fresh-clone run gave 19.6 / 20.0 / 60.4% at 240, with initech done at 251. Expect it to finish at about
+claim 250.)
+
 After about claim 250 initech has run out (150 / 0.6), so acme and globex split the rest.
 
 ### 5. Retry → DLQ → replay
@@ -147,7 +150,9 @@ Expected after the sleep:
 ### Also: cron
 
 ```bash
-post /schedules '{"cron":"* * * * *","job":{"type":"echo","payload":{"tick":true}}}'
+SCHED=$(post /schedules '{"cron":"* * * * *","job":{"type":"echo","payload":{"tick":true}}}' | id_of)
+sleep 70; curl -s -H "$K" "$API/jobs?type=echo" | grep -o '"tick":true' | wc -l   # one per minute elapsed
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H "$K" $API/schedules/$SCHED  # 204: stop it
 ```
 
 Within a minute, exactly one job per tick appears (`curl -s -H "$K" "$API/jobs?type=echo" | grep tick`). Its
