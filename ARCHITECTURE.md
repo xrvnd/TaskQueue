@@ -117,4 +117,14 @@ handled rather than misreported as 409.
 - **Error history:** each error is `{at ($$NOW), worker_id, attempt, message}`. Only the last 10 are kept
   (`$slice: -10`), and `error` holds the latest message.
 
-DLQ, fairness, DAG and cron sections are added with the phases that implement them.
+## DLQ (`services/dlq.py`)
+
+- **No separate collection:** the DLQ is just jobs with `status:"dead"`.
+- **`GET /dlq`:** lists the tenant's dead jobs with cursor pagination (`tenant_status` index).
+- **`POST /dlq/{id}/replay`:** a compare-and-set on `{_id, tenant_id, status:"dead"}`. It sets `pending`, `q:"ready"`,
+  `attempts:0`, available now, and clears `cancel_requested`. Of any number of concurrent replays, exactly one
+  matches. The rest get 409, or 404 for another tenant's job, and no extra work is created.
+- **Fence and error history are kept**, so the next claim takes `fence + 1`. A write from a run that started before
+  the job died stays rejected.
+
+Fairness, DAG and cron sections are added with the phases that implement them.
