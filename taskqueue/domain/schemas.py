@@ -50,6 +50,7 @@ class JobOut(BaseModel):
     max_attempts: int
     timeout_seconds: float
     fence: int
+    worker_id: str | None = None
     result: Any = None
     errors: list[dict[str, Any]] = Field(default_factory=list)
     cancel_requested: bool

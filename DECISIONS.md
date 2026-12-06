@@ -158,6 +158,15 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
 - Cron concurrency is tested with three schedulers that each have their own MongoDB client, inside one test
   process. That is the same DB-level race as three worker processes. The real three-worker stack was exercised in
   the Docker gate.
+- **Phase 5 single commit (`ad15790`).** The plan was one commit per green step (workflows, resolution, propagation,
+  cron). All four steps were built before the first commit, and their docs live in the same ARCHITECTURE/DSA/
+  DECISIONS sections, so splitting afterwards would have meant reconstructing intermediate states. The steps were
+  verified together (90 tests) and committed as one. Later steps went back to one commit each (`9529091`, `244cb55`).
+- **Cron concurrency test.** `test_cron.py::test_concurrent_schedulers_create_one_job_per_tick` runs three schedulers
+  as **three separate MongoDB clients inside one test process**, not three separate scheduler processes. The race
+  is decided by the unique index and the CAS in MongoDB, so it is the same either way. The real three-worker stack
+  was exercised in the Docker gate (one tick, one job).
+- **`JobOut` exposes `worker_id`**, so the README demos can name the worker to kill or pause without a DB shell.
 
 ## Deferred extras
 

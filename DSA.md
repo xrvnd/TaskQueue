@@ -126,3 +126,32 @@ new jobs. They are checked inside the transaction instead: they must exist and b
 
 `parents_done` stores the satisfied parent ids themselves, not a count. Re-applying an edge is a set union and
 therefore a no-op, and the subset test is exact even when the same parent is resolved twice.
+
+## Weighted fair scheduling (SFQ)
+
+The full algorithm, invariants, a 1:1:3 worked example and the concurrency correction are in
+[DECISIONS.md](DECISIONS.md#weighted-fairness-start-time-fair-queueing-sfq). The data structure is one pool
+document, `{V, tenants: {id: {weight, vtime, backlogged}}}`.
+
+| Step | Cost |
+|---|---|
+| Read the pool doc and sort tenants by start tag `(vtime if backlogged else max(vtime, V), id)` | O(T log T) |
+| Probe tenants in order with the claim (partial-index seek each) | up to T × O(log n) |
+| Charge: one pipeline update, including `min` over backlogged vtimes for the V cap | O(T) on one document |
+
+Over any window where a set of tenants stays backlogged, tenant t receives `weight_t / Σ weights` of the claims, ±
+about one increment plus the concurrency skew (≤ W per round). Measured with 3 real workers: 20.0 / 20.0 / 60.0% over
+240 claims.
+
+## Retry backoff
+
+`delay(N) = min(cap, base · 2^(N−1)) · U(0.5, 1.0)` after the N-th failed run: O(1). With base 2s and cap 300s:
+
+| failed run N | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | ≥ 9 |
+|---|---|---|---|---|---|---|---|---|---|
+| full delay (s) | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 300 |
+| jittered range (s) | 1–2 | 2–4 | 4–8 | 8–16 | 16–32 | 32–64 | 64–128 | 128–256 | 150–300 |
+
+The jitter spreads retries of jobs that failed together, so they don't hit a recovering dependency in lockstep.
+The same formula is evaluated inside the claim pipeline for expired leases (`$pow`, `$rand`), and a test checks
+both.
