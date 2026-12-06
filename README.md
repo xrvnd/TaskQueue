@@ -203,13 +203,14 @@ Section numbers follow the assessment brief as referenced in the implementation 
 
 ### Timing-sensitive tests
 
-All of these passed on every full-suite run made during development (more than ten). The fairness suite was also
-run 5 times in a row after the algorithm fix.
+`test_fairness.py::test_late_tenant_is_not_starved` was flaky until DECISIONS #29 fixed a real tie-break bug. Since
+then the fairness file has passed 10 runs in a row. All other timing-sensitive tests have passed on every full-suite
+run during development.
 
 | Test | Why it is timing-sensitive | Built-in repetition |
 |---|---|---|
 | `test_crash.py`, `test_shutdown.py` | Spawn real worker processes and wait (up to 15–20s) for lease expiry or SIGTERM handling | 1 run each |
-| `test_fairness.py` | ±5-point tolerance under concurrent claimers; a heavily loaded CI box could skew shares | 1,000 claims; whole file 5× consecutively green |
+| `test_fairness.py` | ±5-point tolerance under concurrent claimers; a heavily loaded CI box could skew shares | 1,000 claims; whole file 10× consecutively green after the last fix (DECISIONS #29) |
 | `test_lease.py`, `test_fencing.py` | Wait for real 1s / 0.6s lease expiry | Condition waits, ≤ 5s each |
 | `test_dag.py::test_concurrent_parent_completion_never_strands_child` | Holds the transaction open 20ms to hit the race | 20 rounds |
 | `test_claim.py`, `test_cron.py`, `test_dag.py` (two parents), `test_idempotency.py`, `test_dlq.py` | Concurrency races | 20 rounds or 20 concurrent requests |

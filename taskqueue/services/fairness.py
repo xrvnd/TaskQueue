@@ -54,14 +54,19 @@ def start_tag(state: dict[str, Any], v: float) -> float:
 
 
 async def tenant_order(db: Db, pool: str = DEFAULT_POOL) -> list[tuple[str, bool]]:
-    """(tenant, backlogged) by start tag ascending, ties by id. A stale snapshot can only reorder
-    one round: every charge is computed against the live document."""
+    """(tenant, backlogged) by start tag; ties go to arriving tenants, then by id.
+
+    A stale snapshot can only reorder one round: every charge uses the live document."""
     doc = await db.fair_state.find_one({"_id": pool})
     if doc is None:
         return []
     v: float = doc["V"]
     tenants: dict[str, dict[str, Any]] = doc["tenants"]
-    ordered = sorted(tenants, key=lambda t: (start_tag(tenants[t], v), t))
+    # On equal tags an arriving tenant goes first: its tag floats at V, so it would otherwise tie
+    # with (and lose to) the least-served backlogged tenant indefinitely.
+    ordered = sorted(
+        tenants, key=lambda t: (start_tag(tenants[t], v), bool(tenants[t]["backlogged"]), t)
+    )
     return [(t, bool(tenants[t]["backlogged"])) for t in ordered]
 
 

@@ -84,9 +84,11 @@ async def test_late_tenant_is_not_starved(db: Db, long_lease: Settings) -> None:
     after = [j.tenant_id for j in await _claims(db, pool, 40, long_lease)]
 
     positions = [i + 1 for i, t in enumerate(after) if t == late]
-    # Share 1/6: exact SFQ serves it at 1, 7, 13, 19, 25; a few places of concurrency skew allowed.
+    # Share 1/6: serial SFQ serves it at 1, 7, 13, 19, 25. With W=3 concurrent claimers a stale
+    # round can hand it up to 3 claims at once, which it then repays, so allow W rounds of skew.
     assert len(positions) == 5, positions
-    assert positions[0] <= 4 and positions[-1] <= 30, positions
+    assert positions[0] <= 3, positions  # arrives first: no waiting behind the backlog
+    assert positions[-1] <= 25 + 3 * 4, positions
 
 
 async def test_idle_tenant_gets_no_burst_on_return(db: Db, long_lease: Settings) -> None:

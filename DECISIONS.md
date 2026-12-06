@@ -32,6 +32,8 @@ Every AI suggestion is reviewed before commit; corrections are recorded as they 
 | 26 | Plan: propagate inline after each terminal write, with the sweep as a backup after 5s | Two code paths for one guarantee, and the approved direction was a single mechanism | The sweep is the only propagation path, with no age filter, so children react within about one maintenance interval (~1s) | test_dag, test_cascade |
 | 27 | Replay left `propagated:false` from the dead state | A replayed (now pending) job would sit in the sweep's partial index, and if the sweep had not run yet, `cancel` children would be cancelled for an outcome that no longer stands | Replay sets `propagated:true`; the job's next terminal transition sets it false again | test_cascade::test_hold_waits_for_replay_and_success |
 | 28 | Duplicate idempotency key in the dependent-job path caught as `DuplicateKeyError` | Inside the workflow transaction the insert used `insert_many`, which reports duplicates as `BulkWriteError`; concurrent keyed requests returned 500 | A single-job workflow inserts with `insert_one` | test_job_dependencies::test_idempotency_with_dependencies |
+| 29 | Tenant order tie-broken by id only (after the #24 cap) | An arriving tenant's tag floats at V, and V equals the least-served backlogged tenant's vtime, so the newcomer *ties* with it and loses on id indefinitely. `test_late_tenant_is_not_starved` failed 5 of 8 runs (first claim at 7–10). It had passed its first 5 runs, and a later full-suite run caught it | Ties go to non-backlogged (arriving) tenants first. Both are at the same virtual time, so neither order is unfair, and the newcomer waits only for claims already in flight. The test's bound on the 5th claim now allows the documented skew of W per round | test_fairness 10× consecutive green; full suite |
+| 30 | Gate command piped pytest through `tail` | The pipeline's exit status was `tail`'s, so commit `46f9922` (docs + `worker_id`) went in while the late-tenant test was failing | Fixed in the next commit; gate commands now check pytest's own status (`set -o pipefail`) | git history |
 
 ## Weighted fairness: start-time fair queueing (SFQ)
 
@@ -54,8 +56,8 @@ document, so a charge reads and writes them in one atomic update (#22).
 - **V (global virtual time)** is the system's current virtual time: it never exceeds the finish tag of any
   backlogged tenant. It only moves inside a charge and is monotone.
 
-**Selection.** Read the pool doc once. Order tenants by `(S_t, tenant_id)` ascending; the id tie-break makes the
-order deterministic. Probe in that order with the atomic claim (`claim_one`). The first probe that starts a run wins.
+**Selection.** Read the pool doc once. Order tenants by `(S_t, backlogged_t, tenant_id)` ascending. On equal start
+tags an arriving tenant goes first (#29), and the id makes the order deterministic. Probe in that order with the atomic claim (`claim_one`). The first probe that starts a run wins.
 - A probe that finds nothing eligible skips the tenant: no charge, and if it was backlogged, `mark_idle` clears the
   flag. "Eligible" is exactly the claim filter (`q:"ready"` and `available_at <= $$NOW`), so delayed jobs (future
   `available_at`) and blocked jobs (no `q`) never make a tenant look backlogged.
