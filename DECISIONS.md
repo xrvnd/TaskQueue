@@ -105,6 +105,17 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
   so the skew is bounded by about W per round and does not accumulate.
 - Evidence: `test_weighted_shares_under_concurrent_claimers` (6 concurrent claimers, 1,000 claims, ±5 pts) failed
   on v1 and passes on the implemented version 5 runs in a row.
+- Evidence on the real stack, with 3 worker processes. acme, globex and initech (weights 1/1/3) each got 150 echo
+  jobs, all with the same `run_at` so no tenant had a head start. Shares by completion order:
+
+  | first N succeeded | acme | globex | initech |
+  |---|---|---|---|
+  | 100 | 21.0% | 20.0% | 59.0% |
+  | 200 | 19.5% | 20.0% | 60.5% |
+  | 240 | 20.0% | 20.0% | 60.0% |
+
+  initech ran out of jobs at claim 249, as predicted (150 / 0.6 = 250). After that only acme and globex were
+  backlogged, and they split the rest evenly.
 
 **Known limitations**
 - **Crash gap between claim and charge.** Claim and charge are separate writes; there is no reservation protocol,
