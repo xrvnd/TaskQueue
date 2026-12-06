@@ -127,4 +127,12 @@ handled rather than misreported as 409.
 - **Fence and error history are kept**, so the next claim takes `fence + 1`. A write from a run that started before
   the job died stays rejected.
 
+## Stats (`GET /stats`)
+
+- **What it returns:** the caller's job counts per status (all six statuses, zero-filled) and a total.
+- **How:** one `$match {tenant_id}` + `$group {status}` aggregation over the `tenant_status` index.
+- **Consistency:** it runs at `readConcern: "snapshot"`, so every count comes from one point in time and the total
+  always equals the sum.
+- **Known lag:** an expired lease still counts as `running` until the next claim pass settles it.
+
 Fairness, DAG and cron sections are added with the phases that implement them.

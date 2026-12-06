@@ -60,3 +60,9 @@ class JobPage(BaseModel):
 
 class HealthOut(BaseModel):
     status: str
+
+
+class StatsOut(BaseModel):
+    tenant_id: str
+    total: int
+    by_status: dict[JobStatus, int]
