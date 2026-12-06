@@ -8,6 +8,7 @@ from pymongo.errors import PyMongoError
 from taskqueue.core.config import Settings, get_settings
 from taskqueue.core.db import Db, connect
 from taskqueue.services.fairness import claim_next
+from taskqueue.worker.maintenance import maintenance_loop
 from taskqueue.worker.runner import run_job
 
 log = logging.getLogger("taskqueue.worker")
@@ -38,6 +39,7 @@ async def main() -> None:
         loop.add_signal_handler(sig, stopping.set)
     client, db = connect(settings)
     log.info("worker %s started", settings.worker_id)
+    maintenance = asyncio.create_task(maintenance_loop(db, stopping, settings.maintenance_interval))
     failures = 0
     try:
         while not stopping.is_set():
@@ -54,6 +56,8 @@ async def main() -> None:
             if not ran:
                 await _pause(stopping, random.uniform(settings.poll_min, settings.poll_max))
     finally:
+        stopping.set()
+        await maintenance
         await client.close()
         log.info("worker %s stopped", settings.worker_id)
 

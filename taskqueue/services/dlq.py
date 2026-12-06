@@ -32,6 +32,9 @@ async def replay(db: Db, tenant_id: str, raw_id: str) -> tuple[ReplayOutcome, Jo
                     "available_at": "$$NOW",
                     "lease_until": None,
                     "cancel_requested": False,
+                    # The dead state is superseded, so it must not be propagated anymore:
+                    # hold children wait for this job's next outcome instead.
+                    "propagated": True,
                     "updated_at": "$$NOW",
                 }
             }

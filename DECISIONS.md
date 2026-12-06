@@ -26,8 +26,11 @@ Every AI suggestion is reviewed before commit; corrections are recorded as they 
 | 20 | No API healthcheck in Compose | `up --wait` returned before uvicorn listened, so the first request failed (seen in the Phase 3 gate) | Stdlib `urllib` healthcheck on `/health` (slim image has no curl) | `docker compose up --build --wait`, API `healthy` |
 | 21 | Fenced writes asserted by a few spot tests | No single proof that *every* worker write checks fence, running status and lease (raised in review) | Matrix test: 5 writes × {valid, stale fence, expired lease, not running}; a rejected write must leave the doc byte-identical | test_fencing::test_every_worker_write_is_fenced |
 | 22 | SFQ with per-tenant docs plus a separate `{_id:"global", V}` doc | A charge (tenant vtime) and the V advance were two writes on two documents, so they were not atomic | One pool document holds V and every tenant's vtime; the charge is one pipeline update | test_fairness |
-| 23 | SFQ snapped every charge to V (`S = max(vtime, V)`) | Under concurrent workers V runs ahead of tenants that are still backlogged, and the snap throws away their owed service on every charge. With weights 1:1:3 and 3 claimers, C got 29 of 300 claims instead of 180; 1 claimer gave the exact 180/60/60. **AI miss:** the "checked before implementing" simulation was serial only and never modelled concurrent charges | Snap only tenants that were idle: a `backlogged` flag set by a charge and cleared when a probe finds nothing eligible (SFQ's actual rule) | test_fairness::test_weighted_shares_under_concurrent_claimers (fails on v1) |
+| 23 | SFQ snapped every charge to V (`S = max(vtime, V)`) | Under concurrent workers V runs ahead of tenants that are still backlogged, and the snap throws away their owed service on every charge. With weights 1:1:3 and 3 claimers, C got 29 of 300 claims instead of 180; 1 claimer gave the exact 180/60/60. **AI miss:** the "checked before implementing" simulation was serial only and never modelled concurrent charges | Snap only tenants that were idle: a `backlogged` flag set by a charge and cleared when a probe finds nothing eligible (SFQ's actual rule). Accepted limitation: a stale empty probe can clear `backlogged` concurrently with a new arrival; the tenant is then snapped to V and may temporarily lose some service, but it can never accumulate idle credit or gain a burst | test_fairness::test_weighted_shares_under_concurrent_claimers (fails on v1); test_late_tenant_is_not_starved |
 | 24 | V advanced as `max(V, S)` (largest start tag charged) | Under concurrency V overshot backlogged tenants, so a newcomer joining at V waited behind them: its first claim came at position 10 instead of about 1 | `V := max(V, min(S, least backlogged vtime))`; keeps the invariant V ≤ every backlogged vtime, and serial behaviour is unchanged | test_fairness::test_late_tenant_is_not_starved |
+| 25 | Race test for workflow creation vs parent completion ran the sweep only after both finished | The missed-wakeup window (parent finishes and is swept between the transaction's read and its commit) was never hit. Mutation check: the test still passed with the `child_seq` touch removed | Sweeps run continuously during creation, and the test holds the transaction open 20ms after the touch (`_touch_parents` seam). Without the touch it fails; with it, it passes | test_dag::test_concurrent_parent_completion_never_strands_child (mutation-checked) |
+| 26 | Plan: propagate inline after each terminal write, with the sweep as a backup after 5s | Two code paths for one guarantee, and the approved direction was a single mechanism | The sweep is the only propagation path, with no age filter, so children react within about one maintenance interval (~1s) | test_dag, test_cascade |
+| 27 | Replay left `propagated:false` from the dead state | A replayed (now pending) job would sit in the sweep's partial index, and if the sweep had not run yet, `cancel` children would be cancelled for an outcome that no longer stands | Replay sets `propagated:true`; the job's next terminal transition sets it false again | test_cascade::test_hold_waits_for_replay_and_success |
 
 ## Weighted fairness: start-time fair queueing (SFQ)
 
@@ -121,6 +124,10 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
 - **Crash gap between claim and charge.** Claim and charge are separate writes; there is no reservation protocol,
   by agreement. A worker that crashes after claiming but before charging leaves that one run uncharged: a bounded
   under-charge of one claim per crash.
+- **Stale empty probe (accepted, see #23).** A probe that found a tenant empty can clear `backlogged` at the same
+  moment a new job arrives for it. That tenant's next claim is then snapped up to V, so it may temporarily lose
+  some service it was owed. It can never gain from this: a snap only moves the start tag *up*, so the tenant can't
+  accumulate idle credit or get a burst. `test_late_tenant_is_not_starved` stays as the regression test.
 - **`mark_idle` is a separate write.** If a crash loses it, a tenant stays flagged backlogged while idle. When it
   returns it continues from its old vtime, and invariant 1 still caps V. So at worst it gets a small burst bounded
   by how far behind V it was.
@@ -141,6 +148,14 @@ serial: checked against the real `charge` / `tenant_order` on MongoDB.
 - Per the approved direction, the repair sweep is the only reconciliation path for children; workers do not propagate inline after a terminal write.
 - `/stats` returns per-status counts and a total, as in the plan. The assessment brief itself was not available to
   check for further required fields.
+- Phase 5: running descendants are not given `cancel_requested`. A child runs only once every parent is satisfied,
+  and a satisfied parent is terminal and cannot fail afterwards (replay applies only to dead jobs, which never
+  satisfied a `cancel`/`hold` child). So a cascade can only reach blocked children.
+- `POST /jobs` does not accept `depends_on`; dependencies are created through `POST /workflows` (a one-job workflow
+  can depend on existing jobs).
+- Cron concurrency is tested with three schedulers that each have their own MongoDB client, inside one test
+  process. That is the same DB-level race as three worker processes. The real three-worker stack was exercised in
+  the Docker gate.
 
 ## Deferred extras
 

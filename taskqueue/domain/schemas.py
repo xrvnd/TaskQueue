@@ -36,6 +36,9 @@ class JobCreate(BaseModel):
 class JobOut(BaseModel):
     id: str
     tenant_id: str
+    depends_on: list[str] = Field(default_factory=list)
+    parents_done: list[str] = Field(default_factory=list)
+    canceled_by: str | None = None
     type: str
     payload: dict[str, Any]
     priority: int
@@ -66,3 +69,35 @@ class StatsOut(BaseModel):
     tenant_id: str
     total: int
     by_status: dict[JobStatus, int]
+
+
+MAX_WORKFLOW_JOBS = 500
+
+
+class WorkflowNode(JobCreate):
+    key: str = Field(min_length=1, max_length=100)
+    # Each entry is a key of this workflow or the id of an existing job of the same tenant.
+    depends_on: list[str] = Field(default_factory=list, max_length=MAX_WORKFLOW_JOBS)
+
+
+class WorkflowCreate(BaseModel):
+    jobs: list[WorkflowNode] = Field(min_length=1, max_length=MAX_WORKFLOW_JOBS)
+
+
+class WorkflowOut(BaseModel):
+    jobs: dict[str, JobOut]
+
+
+class ScheduleCreate(BaseModel):
+    cron: str = Field(description="Five-field cron expression, evaluated in UTC")
+    job: JobCreate
+
+
+class ScheduleOut(BaseModel):
+    id: str
+    tenant_id: str
+    cron: str
+    job: dict[str, Any]
+    enabled: bool
+    next_run_at: datetime
+    created_at: datetime

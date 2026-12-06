@@ -97,3 +97,32 @@ sends (explain does not apply the update), so the evidence covers the real query
 }
 ```
 </details>
+
+## Workflow validation: Kahn's algorithm
+
+`services/dag.py:find_cycle`. V = jobs in the workflow (≤ 500), E = local dependency edges.
+
+1. Build the parent lists, the child lists and each node's in-degree (local parents only): O(V + E).
+2. Kahn: start a FIFO queue with every in-degree-0 node. Pop a node, decrement each child's in-degree, and push a
+   child when it reaches 0. Each node and edge is touched once: **O(V + E)**.
+3. If fewer than V nodes were freed, the unfreed ones contain a cycle. A three-colour DFS over just those nodes
+   finds a back edge, and the path from that ancestor gives the cycle. Also O(V + E).
+   - The 422 message reads `a -> b -> c -> a`, where `x -> y` means x depends on y.
+   - A self-dependency is a 1-cycle: `a -> a`.
+
+External parents (existing job ids) cannot be part of a cycle, because they already exist and cannot depend on
+new jobs. They are checked inside the transaction instead: they must exist and belong to the same tenant.
+
+## Dependency resolution
+
+| Operation | Index / structure | Cost |
+|---|---|---|
+| Children of a job (propagation) | `children`: multikey `{depends_on: 1}` | O(log n + children), no collection scan |
+| Resolve one edge | single-doc pipeline: `$setUnion` + `$setIsSubset` on `depends_on` / `parents_done` | O(d log d), d = number of the child's parents (≤ 500) |
+| Find work for the repair sweep | `repair_sweep`: partial `{propagated, updated_at}` where `propagated:false` | O(log n + k). The index holds only unpropagated jobs |
+| Cascade from one terminal job | BFS with a FIFO queue and a `visited` set | O(V + E) over the affected subgraph |
+| Cron tick dedup | `cron_tick`: unique partial `{schedule_id, tick}` | O(log n) per insert |
+| Due schedules | `{enabled, next_run_at}` | O(log n + due) |
+
+`parents_done` stores the satisfied parent ids themselves, not a count. Re-applying an edge is a set union and
+therefore a no-op, and the subset test is exact even when the same parent is resolved twice.

@@ -15,7 +15,7 @@ Client ──X-API-Key──► api ──► MongoDB rs0 ◄── worker-1 ┐
 | `api` | Auth, validation, job CRUD (workflows, schedules, DLQ, cancel, stats arrive in later phases) |
 | `seed` | Idempotent upsert of 3 demo tenants (weights 1/1/3) and fairness docs |
 | `mongo` | Only shared state; replica set enables transactions |
-| `worker-1..3` | Claim, execute with heartbeat, fenced finalize (`python -m taskqueue.worker`, `WORKER_ID` per service) |
+| `worker-1..3` | Claim, execute with heartbeat, fenced finalize (`python -m taskqueue.worker`, `WORKER_ID` per service). Each also runs the maintenance loop: cron ticks + propagation repair sweep (no separate scheduler service) |
 
 ## Time sources
 
@@ -148,4 +148,71 @@ made during implementation are in [DECISIONS.md](DECISIONS.md#weighted-fairness-
   the tenant idle, so it cannot bank credit.
 - **Tenants:** `seed` registers the demo tenants with `register_tenant`. Re-seeding keeps fairness state.
 
-DAG and cron sections are added with the phases that implement them.
+## Workflows (`POST /workflows`, `services/dag.py`)
+
+- **Request:** up to 500 jobs. Each has a `key` and `depends_on` entries, which are either keys in the same workflow
+  or ids of existing jobs of the same tenant. Each also has its own `on_parent_failure`: `cancel` (default), `hold`
+  or `continue`.
+- **Validation (422):** duplicate keys, unknown keys, self-dependency and cycles. Cycles are found with Kahn's
+  algorithm, and the error carries the actual path (DSA.md).
+- **One transaction (`with_transaction`) creates every job or none:**
+  1. **Touch** every external parent (`$inc child_seq`). A parent that is missing or belongs to another tenant
+     aborts the transaction with 422.
+  2. **Read** the external parents' statuses.
+  3. **Insert** all jobs. A child is `pending` only if every parent is already satisfied. Otherwise it is `blocked`,
+     or created `canceled` if an external parent already failed and its policy is `cancel`.
+- **Why the touch is there.** Without it, a parent could finish after the transaction read it as running but before
+  the commit. The sweep that propagates the parent would then find no children (they are not committed yet) and
+  mark it done, stranding the child as `blocked` forever.
+  - With the touch, the parent is in the transaction's write set.
+  - If the parent's completion commits first, the touch hits a **write conflict** and `with_transaction` retries the
+    whole callback. The retry reads the parent as finished and records it in `parents_done`.
+  - If the touch comes first, the completion **waits** for the commit, so the sweep that propagates the parent can
+    see the children.
+  - `test_concurrent_parent_completion_never_strands_child` holds this window open and fails without the touch.
+
+## Dependency resolution and propagation
+
+- **Every terminal transition sets `propagated:false`:** worker success, failure → dead, cancel-ack, release → dead,
+  the claim pipeline's dead/cancel, the cancel API, and cascade cancels.
+- **The repair sweep is the only reconciliation path.** It runs in every worker's maintenance loop (about every 1s,
+  jittered). It takes terminal jobs with `propagated:false`, oldest first, in bounded batches, and propagates each.
+  Children therefore react within about one interval.
+- **Resolve edge.** One pipeline update on `{_id: child, status: "blocked", depends_on: parent}`:
+  - `parents_done = $setUnion(parents_done, [parent])`;
+  - if `$setIsSubset(depends_on, parents_done)`, the child becomes `pending` with `q:"ready"` and
+    `available_at = run_at`, so its own `run_at` still applies.
+  - Record and check are one atomic step. Of two parents finishing together, only one update can see the full set
+    while the child is still `blocked`, so the child is unblocked exactly once. Repeating an edge is a no-op.
+- **Propagation is a BFS from a terminal job.** Its direct blocked children are found through the `depends_on`
+  index. For each child:
+
+  | parent outcome | child policy | action |
+  |---|---|---|
+  | succeeded | any | resolve edge |
+  | dead / canceled | `cancel` | blocked → `canceled`, `canceled_by = parent`, `propagated:false`; enqueue if newly canceled |
+  | dead / canceled | `hold` | nothing: stays blocked until the parent is replayed and succeeds |
+  | dead / canceled | `continue` | resolve edge (the failed dependency counts as satisfied) |
+
+  - `visited` only stops a job from being traversed twice. Every incoming edge is still handled by its own parent,
+    so a `continue` child with two failed parents receives both edges.
+  - The job is then marked `propagated:true`, but only if it is still in the status that was propagated.
+- **Crash recovery.** A crash after the terminal write, or partway through propagation, leaves `propagated:false`.
+  The next sweep redoes it, and every step is idempotent. Concurrent sweeps on all workers are safe for the same
+  reason.
+- **Replay** sets `propagated:true` along with `pending`. The dead outcome is superseded, so `hold` children wait for
+  the job's next terminal outcome instead.
+
+## Cron (`/schedules`, `services/schedules.py`)
+
+- **Schedule:** a five-field cron expression evaluated in UTC (validated with croniter; 422 otherwise) and a job
+  template. Schedules are tenant-scoped: list, create and delete only touch the caller's own.
+- **`fire_due`** runs in every worker's maintenance loop. For each schedule with `next_run_at <= db_now()`:
+  1. **Insert first.** The job is created with `schedule_id` and `tick = next_run_at`. The unique `(schedule_id,
+     tick)` index lets exactly one insert per tick succeed across all workers; the others get `DuplicateKeyError`
+     and move on.
+  2. **Then CAS.** `update_one({_id, next_run_at: tick}, {next_run_at: next cron time after now})`. Only one worker
+     advances it.
+- **Crash between 1 and 2.** The next pass hits the duplicate key (no second job) and then advances.
+- **Missed ticks (downtime).** The next time is computed from *now*, not from the tick, so any number of missed
+  ticks produce one catch-up job.

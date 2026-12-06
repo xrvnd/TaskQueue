@@ -12,11 +12,17 @@ from taskqueue.core.db import Db
 from taskqueue.domain.enums import TERMINAL, JobStatus
 from taskqueue.domain.schemas import JobCreate, JobOut, JobPage
 
+_ID_FIELDS = {"id", "depends_on", "parents_done", "canceled_by"}
+
 
 def to_out(doc: dict[str, Any]) -> JobOut:
+    canceled_by = doc.get("canceled_by")
     return JobOut(
         id=str(doc["_id"]),
-        **{k: doc[k] for k in JobOut.model_fields if k != "id" and k in doc},
+        depends_on=[str(p) for p in doc.get("depends_on", [])],
+        parents_done=[str(p) for p in doc.get("parents_done", [])],
+        canceled_by=str(canceled_by) if canceled_by else None,
+        **{k: doc[k] for k in JobOut.model_fields if k not in _ID_FIELDS and k in doc},
     )
 
 

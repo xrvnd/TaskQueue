@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     poll_min: float = Field(default=0.2, ge=0)
     poll_max: float = Field(default=1.0, gt=0)
     shutdown_grace: float = Field(default=20.0, ge=0)
+    maintenance_interval: float = Field(default=1.0, gt=0)
 
 
 @lru_cache
