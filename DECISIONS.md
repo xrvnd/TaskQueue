@@ -1,0 +1,17 @@
+# Decisions: AI suggestions corrected
+
+Every AI suggestion is reviewed before commit; corrections are recorded as they happen.
+
+| # | AI proposal | Problem | Fix | Verified by |
+|---|---|---|---|---|
+| 1 | SFQ read → pick → claim → update vtime as loose steps | Charge not atomic, stale state | Charge only after a successful claim, one atomic pipeline update. Crash gap documented | test_fairness concurrent |
+| 2 | Claim pipeline bumped attempts/fence on the dead/cancel path | Inflated attempts, needless fence bumps | Two-stage pipeline: decide action, then mutate | test_dlq, test_lease |
+| 3 | Expired lease reclaimed and re-run immediately | Violates lease-expiry backoff | `retry` branch in the claim pipeline | test_lease |
+| 4 | Parent completion as `$addToSet` followed by a separate check | Crash gap leaves the child blocked | One pipeline with `$setUnion` + `$setIsSubset` | test_dag |
+| 5 | Cascade canceled all descendants | Ignored per-job `on_parent_failure` and running descendants | Per-node policy table | test_cascade |
+| 6 | Visited set also skipped a node's second parent edge | `continue` child with two failed parents blocked forever | Visited controls traversal only; each edge resolved idempotently | test_cascade diamond |
+| 7 | Workflow referencing an existing parent, no coordination | Missed wakeup if parent completes during creation | Superseded: the repair sweep is the single reconciliation mechanism, no creation transaction on the completion path | test_dag |
+| 8 | Fenced writes didn't check lease validity | Expired-but-unclaimed worker could still finish | `lease_until > $$NOW` in every fenced filter | test_lease |
+| 9 | Claim index assumed efficient | No evidence | explain() for both variants + partial index + automated test | DSA.md, test_claim |
+| 10 | Plan assumed work could be committed from the TaskQueue folder | Folder sat inside an unrelated parent git repo | `git init` inside TaskQueue before the first commit | `git rev-parse --show-toplevel` |
+| 11 | `/health` unauthenticated per the original plan | Phase gate requires an authed `/health` | `/health` requires `X-API-Key` and pings the DB | test_health, test_auth |
